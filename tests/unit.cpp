@@ -1,0 +1,471 @@
+#include <algorithm>
+#include <cstring>
+
+#include "check.h"
+#include "core/detector.h"
+#include "core/journal.h"
+#include "core/levels.h"
+#include "core/policy.h"
+#include "signals.h"
+
+using namespace ae;
+using sig::Signal;
+
+int main(int argc, char** argv) { return runTests(argc > 1 ? argv[1] : nullptr); }
+
+// ---------------------------------------------------------------- levels
+static BlockLevel lastBlock(const Signal& mono, int channels, size_t block = 480) {
+    LevelMeter m;
+    m.configure(sig::kRate, channels);
+    std::vector<float> buf(block * channels);
+    BlockLevel l;
+    for (size_t at = 0; at + block <= mono.size(); at += block) {
+        for (size_t i = 0; i < block; ++i)
+            for (int c = 0; c < channels; ++c) buf[i * channels + c] = c < 2 ? mono[at + i] : 0.f;
+        l = m.process(buf.data(), block);
+    }
+    return l;
+}
+
+TEST("levels: decibel helpers are bounded") {
+    CHECK_NEAR(powerToDb(1), 0, 1e-9);
+    CHECK_NEAR(ampToDb(0.5), -6.0206, 1e-3);
+    CHECK(powerToDb(0) == kSilenceDb);
+    CHECK(ampToDb(-1) == kSilenceDb);
+    CHECK_NEAR(dbToAmp(-20), 0.1, 1e-9);
+}
+TEST("levels: full-scale 1 kHz sine is about -3 dB plus the K-weighting shelf") {
+    const auto l = lastBlock(sig::sine(1000, 1, 500), 2);
+    CHECK_NEAR(powerToDb(l.raw), -3.01, 0.6);
+    CHECK_NEAR(powerToDb(l.mean), -3.01 + 0.7, 0.3);
+    CHECK_NEAR(l.peak, 1.0, 0.01);
+}
+TEST("levels: full-scale square wave is 0 dB unweighted") {
+    CHECK_NEAR(powerToDb(lastBlock(sig::square(500, 1, 500), 2).raw), 0, 0.05);
+}
+TEST("levels: deep bass counts less than midrange") {
+    const auto bass = lastBlock(sig::sine(25, 1, 1000), 2, 1920);
+    const auto mid = lastBlock(sig::sine(1000, 1, 1000), 2, 1920);
+    CHECK(powerToDb(bass.mean) < powerToDb(mid.mean) - 4);
+}
+TEST("levels: mono, stereo and 7.1 give the same loudness for the same front signal") {
+    const Signal s = sig::sine(1000, 0.5, 300);
+    const double mono = powerToDb(lastBlock(s, 1).mean);
+    CHECK_NEAR(powerToDb(lastBlock(s, 2).mean), mono, 0.01);
+    CHECK_NEAR(powerToDb(lastBlock(s, 8).mean), mono, 0.01);
+}
+TEST("levels: a blast that starts 7 ms into a block is still seen as loud") {
+    const auto l = lastBlock(sig::silence(500 + 7) + sig::square(1000, 1, 3), 2);
+    CHECK(powerToDb(l.weighted) > -4.5);
+    CHECK(powerToDb(l.weighted) > powerToDb(l.mean) + 1);
+}
+TEST("levels: silence, empty blocks and bad samples are harmless") {
+    CHECK(powerToDb(lastBlock(sig::silence(100), 2).weighted) == kSilenceDb);
+    LevelMeter m;
+    m.configure(48000, 2);
+    CHECK(m.process(nullptr, 0).weighted == 0);
+    std::vector<float> bad(960, std::nanf(""));
+    bad[3] = INFINITY;
+    m.process(bad.data(), 480);
+    std::vector<float> good(960, 0.f);
+    CHECK(std::isfinite(m.process(good.data(), 480).weighted));
+}
+TEST("levels: unusually large blocks are measured in full") {
+    CHECK_NEAR(powerToDb(lastBlock(sig::square(500, 1, 1000), 2, 24000).raw), 0, 0.05);
+}
+TEST("levels: the mix watch reports only what is new") {
+    MixWatch w;
+    BlockLevel game{0.1, 0.1, 0.1, 0.5f};
+    for (int i = 0; i < 30; ++i) w.push(game);
+    CHECK_NEAR(w.push(game).weighted, 0, 1e-9);
+    BlockLevel both{0.9, 0.9, 0.9, 1.f};
+    CHECK_NEAR(w.push(both).weighted, 0.8, 1e-9);
+    CHECK_NEAR(w.push(both).weighted, 0.8, 1e-9);  // still new on the next passes
+    for (int i = 0; i < 20; ++i) w.push(both);
+    CHECK_NEAR(w.push(both).weighted, 0, 1e-9);  // background by now
+}
+
+// ---------------------------------------------------------------- policy
+TEST("policy: programs are sorted into profiles") {
+    CHECK(classify(L"Discord.exe") == Profile::Voice);
+    CHECK(classify(L"C:\\Program Files\\TeamSpeak 3 Client\\ts3client_win64.exe") == Profile::Voice);
+    CHECK(classify(L"TeamSpeak.exe") == Profile::Voice);
+    CHECK(classify(L"mumble.exe") == Profile::Voice);
+    CHECK(classify(L"chrome.exe") == Profile::Media);
+    CHECK(classify(L"Spotify.exe") == Profile::Media);
+    CHECK(classify(L"cs2.exe") == Profile::Game);
+    CHECK(classify(L"") == Profile::Game);
+}
+TEST("policy: a chosen mode beats the automatic profile") {
+    CHECK(resolve(Mode::Auto, L"discord.exe") == Profile::Voice);
+    CHECK(resolve(Mode::Media, L"discord.exe") == Profile::Media);
+}
+TEST("policy: stricter settings react earlier for every profile") {
+    for (auto p : {Profile::Voice, Profile::Game, Profile::Media}) {
+        const auto r = makeTuning(p, Sensitivity::Relaxed), b = makeTuning(p, Sensitivity::Balanced), s = makeTuning(p, Sensitivity::Strict);
+        CHECK(r.ceilDb > b.ceilDb && b.ceilDb > s.ceilDb);
+        CHECK(r.floorDb > b.floorDb && b.floorDb > s.floorDb);
+        CHECK(b.floorDb < b.ceilDb && s.floorDb < s.ceilDb && r.floorDb < r.ceilDb);
+    }
+}
+TEST("policy: names survive a round trip and bad names fall back") {
+    for (auto m : {Mode::Auto, Mode::Voice, Mode::Game, Mode::Media, Mode::Off}) CHECK(parseMode(modeName(m)) == m);
+    for (auto s : {Sensitivity::Relaxed, Sensitivity::Balanced, Sensitivity::Strict}) CHECK(parseSensitivity(sensitivityName(s)) == s);
+    CHECK(parseMode("nonsense") == Mode::Auto);
+    CHECK(parseSensitivity("") == Sensitivity::Balanced);
+}
+
+// ---------------------------------------------------------------- detector simulation
+// Models what the engine sees: 10 ms passes, the app's gain applied from the
+// next pass on, the peak meter's 129 ms hold, and app samples 40 ms late.
+struct Sim {
+    Detector d;
+    LevelMeter mixMeter, appMeter;
+    MixWatch watch;
+    std::deque<BlockLevel> late;
+    std::deque<float> peaks;
+    double now = 0;
+    bool exact = true, mix = true;
+    double heardMs = 0;      // time the app came out loud (above -14 dB)
+    double heardEnergy = 0;
+    int ducks = 0, mutes = 0;
+    State last = State::Idle;
+    std::vector<std::pair<double, State>> changes;
+
+    explicit Sim(Profile p, Sensitivity s = Sensitivity::Balanced) : d(makeTuning(p, s)) {
+        mixMeter.configure(sig::kRate, 1);
+        appMeter.configure(sig::kRate, 1);
+        d.setExactTrusted(true);
+    }
+    void play(const Signal& app, const Signal& other = {}) {
+        constexpr size_t n = 480;
+        float a[n], m[n];
+        for (size_t at = 0; at + n <= app.size(); at += n) {
+            now += 10;
+            const float g = float(d.gain());
+            float peak = 0;
+            for (size_t i = 0; i < n; ++i) {
+                a[i] = app[at + i] * g;
+                m[i] = a[i] + (at + i < other.size() ? other[at + i] : 0.f);
+                peak = std::max(peak, std::fabs(app[at + i]));
+            }
+            peaks.push_back(peak);
+            if (peaks.size() > 13) peaks.pop_front();
+            const float held = *std::max_element(peaks.begin(), peaks.end());
+            const auto level = appMeter.process(a, n);
+            if (powerToDb(level.mean) > -14) heardMs += 10;
+            heardEnergy += level.mean;
+            if (mix) {
+                const auto rise = watch.push(mixMeter.process(m, n));
+                const double db = powerToDb(rise.weighted) - ampToDb(g);
+                if ((d.state() == State::Idle || d.state() == State::Releasing) && db >= d.threshold() &&
+                    ampToDb(held) >= powerToDb(rise.raw) - ampToDb(g) - 1)
+                    d.feedFast(now, db);
+            }
+            late.push_back(level);
+            if (late.size() > 4) {
+                if (exact) d.feedExact(now, powerToDb(late.front().weighted), powerToDb(late.front().mean));
+                late.pop_front();
+            }
+            if (!exact) d.feedMeter(now, ampToDb(held));
+            d.update(now);
+            if (d.state() != last) {
+                changes.push_back({now, d.state()});
+                if (d.state() == State::Ducked) ++ducks;
+                if (d.state() == State::Muted) ++mutes;
+                last = d.state();
+            }
+        }
+    }
+};
+
+TEST("detector: a voice blast is cut on the first pass") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(5000, 0.4));
+    CHECK(s.ducks == 0);
+    s.heardMs = 0;
+    s.play(sig::blast(200));
+    CHECK(s.ducks == 1);
+    CHECK(s.heardMs <= 10);
+}
+TEST("detector: a long blast is ducked to 5 % and then muted") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(3000, 0.4));
+    s.play(sig::blast(150));
+    CHECK(s.d.state() == State::Ducked);
+    CHECK_NEAR(s.d.gain(), 0.05, 1e-9);
+    s.play(sig::blast(850));
+    CHECK(s.d.state() == State::Muted);
+    CHECK(s.d.gain() <= 0.00001);
+    s.play(sig::blast(20000));
+    CHECK(s.d.state() == State::Muted);  // for as long as it lasts
+    CHECK(s.ducks == 1);
+}
+TEST("detector: the volume is back within half a second of the blast ending") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(3000, 0.4));
+    s.play(sig::blast(2000));
+    s.play(sig::speech(500, 0.4, 9));
+    CHECK(s.d.state() == State::Idle);
+    CHECK(s.d.gain() == 1.0);
+}
+TEST("detector: the volume comes back when the app goes silent or stops") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(1000) + sig::silence(500));
+    CHECK(s.d.gain() == 1.0);
+    Sim stopped(Profile::Voice);
+    stopped.play(sig::speech(2000, 0.4) + sig::blast(1000));
+    CHECK(stopped.d.active());
+    for (int i = 0; i < 60; ++i) stopped.d.update(stopped.now += 10);  // no more data at all
+    CHECK(stopped.d.gain() == 1.0);
+}
+TEST("detector: the release fades instead of jumping") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(1000));
+    double prev = s.d.gain(), biggest = 0;
+    int steps = 0;
+    for (int i = 0; i < 60 && s.d.gain() < 1; ++i) {
+        s.play(sig::silence(10));
+        if (s.d.gain() != prev) { ++steps; biggest = std::max(biggest, s.d.gain() - prev); }
+        CHECK(s.d.gain() >= prev);
+        prev = s.d.gain();
+    }
+    CHECK(s.d.gain() == 1.0);
+    CHECK(steps >= 8);
+    CHECK(biggest < 0.4);
+}
+TEST("detector: a blast during the fade is cut again") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(600));
+    for (int i = 0; i < 200 && (s.d.state() != State::Releasing || s.d.gain() < 0.3); ++i) s.play(sig::silence(10));
+    CHECK(s.d.state() == State::Releasing);
+    s.heardMs = 0;
+    s.play(sig::blast(300));
+    CHECK(s.d.state() == State::Ducked || s.d.state() == State::Muted);
+    CHECK(s.heardMs <= 20);
+}
+TEST("detector: ten minutes of normal voice chat never triggers") {
+    for (double peak : {0.1, 0.3, 0.5, 0.7}) {
+        Sim s(Profile::Voice);
+        for (unsigned i = 0; i < 10; ++i) s.play(sig::speech(15000, peak, 100 + i));
+        CHECK(s.ducks == 0);
+    }
+}
+TEST("detector: a louder person joining is not kept down") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(8000, 0.08));
+    s.play(sig::speech(4000, 0.65, 7));
+    int before = s.ducks;
+    s.play(sig::speech(20000, 0.65, 8));
+    CHECK(s.ducks == before);
+    CHECK(s.d.gain() == 1.0);
+}
+TEST("detector: a moderately loud steady sound is accepted within three seconds") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(5000, 0.08));
+    s.play(sig::sine(700, 0.38, 3500));
+    CHECK(s.d.gain() == 1.0);
+}
+TEST("detector: loud mastered music does not trigger the media profile") {
+    Sim s(Profile::Media);
+    s.play(sig::silence(500) + sig::loudMusic(30000, 1.2));
+    CHECK(s.ducks == 0);
+    CHECK_NEAR(s.d.gain(), 1.0, 1e-9);
+}
+TEST("detector: a distorted video blast is caught in the media profile") {
+    Sim s(Profile::Media);
+    s.play(sig::speech(4000, 0.5));
+    s.heardMs = 0;
+    s.play(sig::blast(3000));
+    CHECK(s.mutes == 1);
+    CHECK(s.heardMs <= 60);
+}
+TEST("detector: gunshots do not trigger the game profile") {
+    Sim s(Profile::Game);
+    Signal burst = sig::speech(1000, 0.2);
+    for (unsigned i = 0; i < 20; ++i) burst += sig::gunshot(1.0, 50 + i);
+    s.play(burst);
+    CHECK(s.ducks == 0);
+}
+TEST("detector: a game shot under a loud voice does not touch the voice app for long") {
+    Sim s(Profile::Voice);
+    const Signal voice = sig::speech(12000, 0.7, 21);
+    Signal game = sig::silence(3000);
+    for (unsigned i = 0; i < 20; ++i) game += sig::gunshot(0.9, 70 + i) + sig::silence(60);
+    s.play(voice, game);
+    CHECK(s.mutes == 0);
+    double lowered = 0, from = 0;
+    for (auto& [t, st] : s.changes) { if (st == State::Ducked) from = t; if (st == State::Idle) lowered += t - from; }
+    CHECK(lowered < 400);
+}
+TEST("detector: a false alarm is taken back quickly and is not reported") {
+    Detector d(makeTuning(Profile::Voice, Sensitivity::Balanced));
+    d.setExactTrusted(true);
+    double now = 1000;
+    d.feedFast(now, -2);
+    d.update(now);
+    CHECK(d.state() == State::Ducked);
+    while (now < 1180) {
+        now += 10;
+        const double db = now <= 1040 ? -40 : -40 + ampToDb(d.gain());  // ordinary speech, 40 ms late
+        d.feedExact(now, db, db);
+        d.update(now);
+    }
+    CHECK(d.gain() == 1.0);
+    CHECK(!d.takeCatch());
+    d.feedFast(now + 10, -2);  // the fast path is benched for a while
+    CHECK(d.state() == State::Idle);
+}
+TEST("detector: spamming blasts keeps the app down instead of fluttering") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4));
+    for (unsigned i = 0; i < 12; ++i) s.play(sig::blast(200, 1, i) + sig::silence(350));
+    CHECK(s.ducks <= 4);
+    s.play(sig::silence(2000));
+    CHECK(s.d.gain() == 1.0);
+}
+TEST("detector: a blast hidden by loud game audio is still caught from the app's own samples") {
+    Sim s(Profile::Voice);
+    s.mix = false;
+    s.play(sig::speech(3000, 0.4));
+    s.heardMs = 0;
+    s.play(sig::blast(1000));
+    CHECK(s.mutes == 1);
+    CHECK(s.heardMs <= 60);
+}
+TEST("detector: works from the peak meter alone") {
+    Sim s(Profile::Voice);
+    s.exact = false;
+    s.d.setExactTrusted(false);
+    s.play(sig::speech(4000, 0.4));
+    CHECK(s.ducks == 0);
+    s.heardMs = 0;
+    s.play(sig::blast(1000));
+    CHECK(s.mutes == 1);
+    CHECK(s.heardMs <= 10);
+    s.play(sig::speech(700, 0.4, 5));
+    CHECK(s.d.gain() == 1.0);
+}
+TEST("detector: meter alone can never hold an app down forever") {
+    Detector d(makeTuning(Profile::Voice, Sensitivity::Balanced));
+    double now = 0;
+    d.feedFast(now, 0);
+    d.update(now);
+    CHECK(d.active());
+    bool released = false;
+    while (now < 6000 && !released) { now += 10; d.feedMeter(now, 0); d.update(now); released = d.gain() == 1.0; }
+    CHECK(released);
+}
+TEST("detector: the user's own volume change wins at once") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(500));
+    s.d.yield(s.now);
+    CHECK(s.d.gain() == 1.0);
+    CHECK(s.d.state() == State::Idle);
+    s.d.feedFast(s.now + 100, 0);
+    CHECK(s.d.state() == State::Idle);
+}
+TEST("detector: release gives the volume back immediately") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(500));
+    s.d.release(s.now);
+    CHECK(s.d.gain() == 1.0);
+    CHECK(!s.d.active());
+}
+TEST("detector: a finished catch is reported once with its length") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(2000, 0.4) + sig::blast(1000) + sig::silence(600));
+    const auto c = s.d.takeCatch();
+    CHECK(c.has_value());
+    if (c) {
+        CHECK(c->muted);
+        CHECK(c->durationMs > 900 && c->durationMs < 1500);
+        CHECK(c->levelDb > -6);
+    }
+    CHECK(!s.d.takeCatch());
+}
+TEST("detector: strict reacts to a level that relaxed lets through") {
+    Sim strict(Profile::Voice, Sensitivity::Strict), relaxed(Profile::Voice, Sensitivity::Relaxed);
+    const Signal s = sig::speech(3000, 0.4) + sig::sine(900, 0.4, 400);
+    strict.play(s);
+    relaxed.play(s);
+    CHECK(strict.ducks == 1);
+    CHECK(relaxed.ducks == 0);
+}
+
+// ---------------------------------------------------------------- journal
+static const char* kId = "{0.0.0.00000000}.{6eda985b}|\\Device\\HarddiskVolume2\\Apps\\Discord.exe%b{0000}";
+
+TEST("journal: survives a round trip") {
+    Journal j;
+    j.clean = false;
+    j.entries.push_back({kId, 0.73f, 0.0365f, true});
+    j.entries.push_back({"weird|id\\with\nnewline \xC3\xA9", 1.f, 1.f, false});
+    Journal r;
+    CHECK(parse(serialize(j), r));
+    CHECK(!r.clean);
+    CHECK(r.entries.size() == 2);
+    if (r.entries.size() == 2) {
+        CHECK(r.entries[0].id == kId);
+        CHECK(r.entries[0].original == 0.73f && r.entries[0].applied == 0.0365f && r.entries[0].lowered);
+        CHECK(r.entries[1].id == j.entries[1].id);
+    }
+}
+TEST("journal: damaged text is rejected") {
+    Journal j;
+    j.entries.push_back({kId, 0.5f, 0.5f, false});
+    std::string text = serialize(j);
+    Journal r;
+    CHECK(!parse("", r));
+    CHECK(!parse("hello", r));
+    CHECK(!parse(text.substr(0, text.size() / 2), r));
+    std::string flipped = text;
+    flipped[text.size() / 2] ^= 1;
+    CHECK(!parse(flipped, r));
+    CHECK(r.entries.empty());
+    CHECK(parse(text, r));
+}
+TEST("journal: impossible volumes are rejected") {
+    Journal j;
+    j.entries.push_back({kId, std::nanf(""), 0.5f, true});
+    Journal r;
+    CHECK(!parse(serialize(j), r));
+    j.entries[0] = {kId, 4.f, 0.5f, true};
+    CHECK(!parse(serialize(j), r));
+}
+TEST("journal: sessions match across a changed disk volume number only") {
+    std::string other = kId;
+    other.replace(other.find("Volume2"), 7, "Volume11");
+    CHECK(sameSession(kId, other));
+    CHECK(sameSession(kId, kId));
+    std::string app = kId;
+    app.replace(app.find("Discord"), 7, "Spotify");
+    CHECK(!sameSession(kId, app));
+    std::string dev = kId;
+    dev[25] = 'f';
+    CHECK(!sameSession(kId, dev));
+}
+TEST("journal: an app we left turned down is restored") {
+    const JournalEntry e{kId, 0.8f, 0.04f, true};
+    CHECK(shouldRestore(e, false, 0.04f, 0.05f, 0.00001f));
+    CHECK(shouldRestore(e, false, 0.000008f, 0.05f, 0.00001f));  // muted right after the last write
+    CHECK(shouldRestore(e, true, 0.04f, 0.05f, 0.00001f));       // Discord closed while it was down
+}
+TEST("journal: a volume the user picked later is left alone") {
+    const JournalEntry e{kId, 0.8f, 0.04f, true};
+    CHECK(!shouldRestore(e, false, 0.5f, 0.05f, 0.00001f));
+    CHECK(!shouldRestore(e, false, 0.8f, 0.05f, 0.00001f));
+    CHECK(!shouldRestore(e, false, 1.0f, 0.05f, 0.00001f));
+    CHECK(!shouldRestore(e, false, 0.0f, 0.05f, 0.00001f));
+}
+TEST("journal: power lost in the instant before the state was written") {
+    const JournalEntry e{kId, 0.8f, 0.8f, false};
+    CHECK(shouldRestore(e, false, 0.04f, 0.05f, 0.00001f));
+    CHECK(shouldRestore(e, false, 0.000008f, 0.05f, 0.00001f));
+    CHECK(!shouldRestore(e, true, 0.04f, 0.05f, 0.00001f));  // clean exit: the user chose 4 %
+    CHECK(!shouldRestore(e, false, 0.3f, 0.05f, 0.00001f));
+}
+TEST("journal: a fade that was cut short is restored") {
+    const JournalEntry e{kId, 0.8f, 0.31f, true};
+    CHECK(shouldRestore(e, false, 0.31f, 0.05f, 0.00001f));
+}

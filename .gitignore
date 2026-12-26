@@ -1,0 +1,15 @@
+/build/
+/build-*/
+/out/
+.vs/
+.vscode/
+CMakeUserPresets.json
+*.user
+*.obj
+*.pdb
+*.ilk
+*.log
+__pycache__/
+.env
+.DS_Store
+Thumbs.db
