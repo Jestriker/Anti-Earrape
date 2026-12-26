@@ -1,0 +1,904 @@
+// SPDX-License-Identifier: LicenseRef-Anti-Earrape-Personal-Use-1.0
+// Copyright (c) 2026 Jestriker. Free for personal use only. See LICENSE.
+#include "engine/audio_engine.h"
+
+#include "engine/callbacks.h"
+
+#include <audioclientactivationparams.h>
+#include <avrt.h>
+#include <endpointvolume.h>
+#include <ksmedia.h>
+
+#include <algorithm>
+#include <cmath>
+#include <utility>
+
+#include "core/levels.h"
+#include "engine/journal_store.h"
+
+namespace ae {
+namespace {
+
+constexpr float kSameVolume = 0.0015f;
+constexpr double kPassMs = 10;
+constexpr double kPeriodicMs = 200, kViewingMs = 50;
+constexpr double kRescanMs = 30000;
+constexpr double kTapLingerMs = 5000;
+constexpr double kNever = 1e18;
+constexpr size_t kMaxPending = 200;
+constexpr REFERENCE_TIME kCaptureBuffer = 2'000'000;  // 200 ms
+
+bool differs(float a, float b) { return std::fabs(a - b) > kSameVolume; }
+
+// The session identifier looks like
+//   {endpoint}|\Device\HarddiskVolume2\Path\App.exe%b{group}
+// which gives the program without having to open its process.
+std::wstring programPath(const std::wstring& id) {
+    const auto bar = id.find(L'|');
+    if (bar == id.npos) return {};
+    const auto end = id.find(L"%b", bar);
+    return id.substr(bar + 1, end == id.npos ? end : end - bar - 1);
+}
+
+bool isFloat(const WAVEFORMATEX* f) {
+    if (f->wBitsPerSample != 32) return false;
+    if (f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    return f->wFormatTag == WAVE_FORMAT_EXTENSIBLE && f->cbSize >= 22 &&
+           reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+}
+
+float currentVolume(ISimpleAudioVolume* v, float fallback) {
+    float x = fallback;
+    return SUCCEEDED(v->GetMasterVolume(&x)) ? x : fallback;
+}
+
+struct Endpoint;
+
+struct Session {
+    uint64_t key = 0;
+    DWORD pid = 0;
+    std::string id;
+    std::wstring instance;
+    ComPtr<IAudioSessionControl> control;
+    ComPtr<ISimpleAudioVolume> volume;
+    ComPtr<IAudioMeterInformation> meter;
+    ComPtr<SessionEvents> events;
+    Endpoint* endpoint = nullptr;
+    bool active = false;
+    bool userMuted = false;
+    float userVolume = 1;  // what the user wants
+    float applied = 1;     // what we last set or saw
+    double peakDb = kSilenceDb;
+
+    bool audible() const { return active && !userMuted && userVolume > 0.0001f; }
+    bool lowered() const { return applied < userVolume && differs(applied, userVolume); }
+};
+
+struct App {
+    DWORD pid = 0;
+    std::wstring exe, path;
+    Mode mode = Mode::Auto;
+    Detector detector;
+
+    ComPtr<IAudioClient> tapClient;
+    ComPtr<IAudioCaptureClient> tap;
+    LevelMeter tapMeter;
+    uint64_t tapKey = 0;
+    bool tapPending = false;
+    double tapRetryAt = 0;
+    double lastPlaying = -1e9;
+    double lastTapSound = -1e9;
+    int tapMisses = 0;
+    double levelDb = kSilenceDb;
+    double lastMeterFeed = -1e9;
+};
+
+struct Endpoint {
+    std::wstring id;
+    ComPtr<IMMDevice> device;
+    ComPtr<IAudioSessionManager2> manager;
+    ComPtr<SessionCreated> created;
+
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    Handle event;
+    LevelMeter meter;
+    MixWatch watch;
+    int channels = 2;
+    double rate = 48000;
+    bool running = false;
+    int failures = 0;
+    double retryAt = 0;
+    bool wanted = false;
+    bool broken = false;  // Windows dropped it: open it again from scratch
+};
+
+Journal withPending(const std::vector<JournalEntry>& pending) {
+    Journal j;
+    j.entries = pending;
+    return j;
+}
+
+}  // namespace
+
+// ================================================================ engine
+
+class AudioEngine::Impl {
+public:
+    void start(EngineOptions options, EngineSettings settings) {
+        options_ = std::move(options);
+        settings_ = std::move(settings);
+        inbox_ = std::make_shared<Inbox>();
+        Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        thread_ = std::thread([this, r = ready.get()] { run(r); });
+        WaitForSingleObject(ready.get(), INFINITE);
+    }
+    void stop() {
+        if (!thread_.joinable()) return;
+        stop_ = true;
+        SetEvent(inbox_->event());
+        thread_.join();
+    }
+    void apply(EngineSettings settings) {
+        {
+            std::lock_guard lock(mutex_);
+            nextSettings_ = std::move(settings);
+        }
+        SetEvent(inbox_->event());
+    }
+    void restoreAll() {
+        restore_ = true;
+        SetEvent(inbox_->event());
+    }
+    void setViewing(bool viewing) {
+        viewing_ = viewing;
+        SetEvent(inbox_->event());
+    }
+    std::vector<AppView> view() const {
+        std::lock_guard lock(mutex_);
+        return view_;
+    }
+
+private:
+    // ------------------------------------------------------------ main loop
+    void run(HANDLE ready) {
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        DWORD task = 0;
+        const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+        _controlfp_s(nullptr, _DN_FLUSH, _MCW_DN);
+
+        store_ = std::make_unique<JournalStore>(options_.journalPath);
+        const Journal old = store_->load();
+        cleanStart_ = old.clean;
+        for (const auto& e : old.entries)
+            if (e.lowered || !old.clean) remember(e);
+
+        connect();
+        SetEvent(ready);
+
+        double nextPeriodic = 0, nextRescan = nowMs() + kRescanMs;
+        while (!stop_) {
+            now_ = nowMs();
+            handleRequests();
+            handleMessages();
+            for (auto& ep : endpoints_)
+                if (ep->running) drainEndpoint(*ep);
+            for (auto& [pid, app] : apps_) {
+                drainTap(*app);
+                feedMeterWhileLowered(*app);
+                app->detector.update(now_);
+                applyGain(*app);
+                report(*app);
+            }
+            if (now_ >= nextPeriodic) {
+                nextPeriodic = now_ + (viewing_ ? kViewingMs : kPeriodicMs);
+                periodic();
+            }
+            if (now_ >= nextRescan || now_ >= rebuildAt_) {
+                nextRescan = now_ + kRescanMs;
+                refreshDevices();
+            }
+            manageStreams();
+            saveJournal();
+            wait();  // last, so that apps already playing are watched right away
+        }
+
+        inbox_->close();
+        for (auto& [pid, app] : apps_) {
+            app->detector.release(now_);
+            applyGain(*app);
+        }
+        saveJournal(true);
+        store_->flush();
+        disconnect();
+        store_.reset();
+        if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+        if (SUCCEEDED(com)) CoUninitialize();
+    }
+
+    void wait() {
+        HANDLE handles[MAXIMUM_WAIT_OBJECTS];
+        DWORD n = 0;
+        handles[n++] = inbox_->event();
+        bool running = false, polling = false, lowered = false;
+        for (auto& ep : endpoints_) {
+            if (ep->running && n < MAXIMUM_WAIT_OBJECTS - 1) {
+                handles[n++] = ep->event.get();
+                running = true;
+            } else if (ep->wanted) {
+                polling = true;
+            }
+        }
+        for (auto& [pid, app] : apps_) lowered |= app->detector.active();
+        DWORD timeout = DWORD(kRescanMs);
+        if (polling) {  // no capture on this device: look at the meters on a timer
+            if (!timer_)
+                timer_ = Handle(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+            LARGE_INTEGER due;
+            due.QuadPart = -50'000;  // 5 ms
+            if (timer_ && SetWaitableTimer(timer_.get(), &due, 0, nullptr, nullptr, FALSE)) handles[n++] = timer_.get();
+            timeout = 10;
+        } else if (lowered) {
+            timeout = DWORD(kPassMs);
+        } else if (running) {
+            timeout = DWORD(viewing_ ? kViewingMs : kPeriodicMs);
+        }
+        if (rebuildAt_ < kNever) timeout = std::min(timeout, DWORD(std::clamp(rebuildAt_ - nowMs(), 0.0, 1000.0)));
+        WaitForMultipleObjects(n, handles, FALSE, timeout);
+    }
+
+    void handleRequests() {
+        std::optional<EngineSettings> next;
+        {
+            std::lock_guard lock(mutex_);
+            next = std::exchange(nextSettings_, std::nullopt);
+        }
+        if (next) {
+            settings_ = std::move(*next);
+            for (auto& [pid, app] : apps_) configure(*app);
+        }
+        if (restore_.exchange(false))
+            for (auto& [pid, app] : apps_) {
+                app->detector.yield(now_);
+                applyGain(*app);
+            }
+    }
+
+    // ------------------------------------------------------------ devices and sessions
+    void connect() {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&enumerator_)))) {
+            rebuildSoon(1000);
+            return;
+        }
+        deviceEvents_ = Microsoft::WRL::Make<DeviceEvents>(inbox_);
+        enumerator_->RegisterEndpointNotificationCallback(deviceEvents_.Get());
+        now_ = nowMs();
+        refreshDevices();
+    }
+
+    void disconnect() {
+        for (auto& [pid, app] : apps_) closeTap(*app);
+        while (!sessions_.empty()) forget(sessions_.begin()->first);
+        for (auto& ep : endpoints_) closeEndpoint(*ep);
+        endpoints_.clear();
+        if (enumerator_ && deviceEvents_) enumerator_->UnregisterEndpointNotificationCallback(deviceEvents_.Get());
+        deviceEvents_.Reset();
+        enumerator_.Reset();
+    }
+
+    void rebuildSoon(double delayMs) { rebuildAt_ = std::min(rebuildAt_, nowMs() + delayMs); }
+
+    void refreshDevices() {
+        rebuildAt_ = kNever;
+        dropEndpoints([](const Endpoint& ep) { return ep.broken; });
+        ComPtr<IMMDeviceCollection> devices;
+        if (!enumerator_) return connect();
+        if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) return rebuildSoon(1000);
+        std::vector<std::wstring> present;
+        UINT count = 0;
+        devices->GetCount(&count);
+        for (UINT i = 0; i < count; ++i) {
+            ComPtr<IMMDevice> device;
+            LPWSTR raw = nullptr;
+            if (FAILED(devices->Item(i, &device)) || FAILED(device->GetId(&raw))) continue;
+            std::wstring id = takeString(raw);
+            present.push_back(id);
+            if (Endpoint* known = findEndpoint(id)) scanSessions(*known);
+            else openEndpoint(std::move(id), std::move(device));
+        }
+        dropEndpoints([&](const Endpoint& ep) { return std::find(present.begin(), present.end(), ep.id) == present.end(); });
+        settlePending();
+    }
+
+    template <class F>
+    void dropEndpoints(F unwanted) {
+        std::erase_if(endpoints_, [&](auto& ep) {
+            if (!unwanted(*ep)) return false;
+            std::vector<uint64_t> gone;
+            for (auto& [key, s] : sessions_)
+                if (s->endpoint == ep.get()) gone.push_back(key);
+            for (auto key : gone) forget(key);
+            closeEndpoint(*ep);
+            return true;
+        });
+    }
+
+    Endpoint* findEndpoint(const std::wstring& id) {
+        for (auto& ep : endpoints_)
+            if (ep->id == id) return ep.get();
+        return nullptr;
+    }
+
+    void openEndpoint(std::wstring id, ComPtr<IMMDevice> device) {
+        auto ep = std::make_unique<Endpoint>();
+        ep->id = std::move(id);
+        ep->device = std::move(device);
+        if (FAILED(ep->device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
+                                        reinterpret_cast<void**>(ep->manager.GetAddressOf()))))
+            return;
+        ep->created = Microsoft::WRL::Make<SessionCreated>(inbox_, ep->id);
+        ep->manager->RegisterSessionNotification(ep->created.Get());
+        endpoints_.push_back(std::move(ep));
+        scanSessions(*endpoints_.back());
+    }
+
+    void closeEndpoint(Endpoint& ep) {
+        closeCapture(ep);
+        if (ep.manager && ep.created) ep.manager->UnregisterSessionNotification(ep.created.Get());
+        ep.created.Reset();
+        ep.manager.Reset();
+    }
+
+    void scanSessions(Endpoint& ep) {
+        ComPtr<IAudioSessionEnumerator> list;
+        int count = 0;
+        // Windows only starts sending session notifications after this enumeration.
+        if (FAILED(ep.manager->GetSessionEnumerator(&list)) || FAILED(list->GetCount(&count))) {
+            ep.broken = true;  // the Windows audio service was restarted
+            return rebuildSoon(1000);
+        }
+        for (int i = 0; i < count; ++i) {
+            ComPtr<IAudioSessionControl> control;
+            if (SUCCEEDED(list->GetSession(i, &control))) addSession(ep, std::move(control));
+        }
+    }
+
+    void addSession(Endpoint& ep, ComPtr<IAudioSessionControl> control) {
+        ComPtr<IAudioSessionControl2> c2;
+        AudioSessionState state = AudioSessionStateExpired;
+        LPWSTR rawId = nullptr, rawInstance = nullptr;
+        if (FAILED(control.As(&c2)) || c2->IsSystemSoundsSession() == S_OK || FAILED(control->GetState(&state)) ||
+            state == AudioSessionStateExpired)
+            return;
+        auto s = std::make_unique<Session>();
+        const HRESULT pidResult = c2->GetProcessId(&s->pid);  // succeeds with a note for multi-process sessions
+        if (FAILED(pidResult) || s->pid == 0 || s->pid == GetCurrentProcessId()) return;
+        if (options_.onlyPid && s->pid != options_.onlyPid) return;
+        if (FAILED(c2->GetSessionInstanceIdentifier(&rawInstance))) return;
+        s->instance = takeString(rawInstance);
+        for (auto& [key, known] : sessions_)
+            if (known->instance == s->instance) return;
+        if (FAILED(c2->GetSessionIdentifier(&rawId))) return;
+        const std::wstring id = takeString(rawId);
+        s->id = toUtf8(id);
+        if (FAILED(control.As(&s->volume)) || FAILED(control.As(&s->meter))) return;
+
+        BOOL muted = FALSE;
+        s->volume->GetMute(&muted);
+        s->userMuted = muted != FALSE;
+        s->userVolume = s->applied = currentVolume(s->volume.Get(), 1);
+        s->active = state == AudioSessionStateActive;
+        s->endpoint = &ep;
+        s->key = ++lastKey_;
+        s->control = std::move(control);
+        s->events = Microsoft::WRL::Make<SessionEvents>(inbox_, s->key);
+        s->control->RegisterAudioSessionNotification(s->events.Get());
+        restoreIfLeftLowered(*s);
+
+        auto& app = apps_[s->pid];
+        if (!app) {
+            app = std::make_unique<App>();
+            app->pid = s->pid;
+            app->path = programPath(id);
+            app->exe = normalizeExe(app->path);
+            configure(*app);
+        }
+        if (s->active) app->lastPlaying = now_;
+        Session& added = *s;
+        sessions_.emplace(added.key, std::move(s));
+        applyGain(*app);  // the app may be lowered right now
+        journalDirty_ = true;
+    }
+
+    // Windows remembers the volume we set, so an app that restarts can come
+    // back turned down. Compare with the journal and with its other sessions.
+    void restoreIfLeftLowered(Session& s) {
+        const auto tune = [&] { return float(settings_.duckPercent / 100); };
+        const float mute = float(Tuning{}.muteGain);
+        std::optional<float> original;
+        for (auto& e : pending_) {
+            if (!sameSession(e.id, s.id)) continue;
+            settled_.push_back(e.id);
+            if (shouldRestore(e, cleanStart_, s.applied, tune(), mute)) original = e.original;
+        }
+        for (auto& [key, other] : sessions_) {
+            if (original || !other->lowered() || !sameSession(other->id, s.id)) continue;
+            if (shouldRestore({other->id, other->userVolume, other->applied, true}, false, s.applied, tune(), mute))
+                original = other->userVolume;
+        }
+        if (original && SUCCEEDED(s.volume->SetMasterVolume(*original, &kOurChange))) s.userVolume = s.applied = *original;
+    }
+
+    void settlePending() {
+        if (settled_.empty()) return;
+        std::erase_if(pending_, [&](const JournalEntry& e) {
+            return std::find(settled_.begin(), settled_.end(), e.id) != settled_.end();
+        });
+        settled_.clear();
+        journalDirty_ = true;
+    }
+
+    void remember(JournalEntry entry) {
+        std::erase_if(pending_, [&](const JournalEntry& e) { return sameSession(e.id, entry.id); });
+        pending_.push_back(std::move(entry));
+        if (pending_.size() > kMaxPending) pending_.erase(pending_.begin());
+    }
+
+    void forget(uint64_t key) {
+        const auto it = sessions_.find(key);
+        if (it == sessions_.end()) return;
+        const std::unique_ptr<Session> s = std::move(it->second);
+        sessions_.erase(it);
+        if (s->lowered()) {
+            // It ended while turned down. Fix what Windows remembers if it still
+            // lets us, and check the app's next session either way.
+            remember({s->id, s->userVolume, s->applied, true});
+            s->volume->SetMasterVolume(s->userVolume, &kOurChange);
+        }
+        s->control->UnregisterAudioSessionNotification(s->events.Get());
+        journalDirty_ = true;
+        const bool last = std::none_of(sessions_.begin(), sessions_.end(), [&](auto& x) { return x.second->pid == s->pid; });
+        if (last) {
+            if (const auto app = apps_.find(s->pid); app != apps_.end()) {
+                app->second->detector.release(now_);
+                report(*app->second);
+                closeTap(*app->second);
+                apps_.erase(app);
+            }
+        }
+    }
+
+    void handleMessages() {
+        for (auto& m : inbox_->take()) {
+            if (m.type == Message::Type::Devices) {
+                rebuildSoon(300);  // devices tend to change in bursts
+            } else if (m.type == Message::Type::NewSession) {
+                if (Endpoint* ep = findEndpoint(m.device)) addSession(*ep, std::move(m.session));
+                settlePending();
+            } else if (m.type == Message::Type::TapReady) {
+                openTap(m);
+            } else if (const auto it = sessions_.find(m.key); it != sessions_.end()) {
+                Session& s = *it->second;
+                if (m.type == Message::Type::Gone) {
+                    forget(m.key);
+                } else if (m.type == Message::Type::State) {
+                    s.active = m.active;
+                    if (s.active) apps_[s.pid]->lastPlaying = now_;
+                } else if (m.type == Message::Type::Volume) {
+                    userChanged(s, m.volume, m.muted);
+                }
+            }
+        }
+    }
+
+    void userChanged(Session& s, float volume, bool muted) {
+        s.userMuted = muted;
+        App& app = *apps_[s.pid];
+        const float current = currentVolume(s.volume.Get(), volume);
+        if (!differs(current, s.applied)) {
+            // Only the mute switch changed, or we lowered the app right after the user's change.
+            if (app.detector.active() && differs(volume, s.applied) && differs(volume, s.userVolume)) {
+                s.userVolume = volume;
+                applyGain(app);
+                journalDirty_ = true;
+            }
+            return;
+        }
+        s.userVolume = s.applied = current;
+        journalDirty_ = true;
+        if (app.detector.active()) {
+            app.detector.yield(now_);
+            applyGain(app);
+        }
+    }
+
+    // ------------------------------------------------------------ apps
+    void configure(App& app) {
+        const auto it = settings_.modes.find(app.exe);
+        app.mode = it == settings_.modes.end() ? Mode::Auto : it->second;
+        Tuning t = makeTuning(resolve(app.mode, app.exe), settings_.sensitivity);
+        t.duckGain = std::clamp(settings_.duckPercent, 1.0, 50.0) / 100;
+        app.detector.setTuning(t);
+        if (!watched(app)) {
+            app.detector.release(now_);
+            applyGain(app);
+        }
+    }
+
+    bool watched(const App& app) const { return settings_.enabled && app.mode != Mode::Off; }
+
+    template <class F>
+    void eachSession(const App& app, F f) {
+        for (auto& [key, s] : sessions_)
+            if (s->pid == app.pid) f(*s);
+    }
+
+    // The loudest volume any playing session of the app has, by the user's setting.
+    float userVolume(const App& app) {
+        float v = 0;
+        eachSession(app, [&](Session& s) { if (s.audible()) v = std::max(v, s.userVolume); });
+        return v;
+    }
+
+    void applyGain(App& app) {
+        const float gain = float(app.detector.gain());
+        eachSession(app, [&](Session& s) {
+            if (gain < 1 && !s.lowered()) {
+                // About to lower it: make sure we give back what the user has right now.
+                const float current = currentVolume(s.volume.Get(), s.applied);
+                if (differs(current, s.applied)) s.userVolume = s.applied = current;
+            }
+            const float target = gain >= 1 ? s.userVolume : s.userVolume * gain;
+            if (target == s.applied) return;
+            if (SUCCEEDED(s.volume->SetMasterVolume(target, &kOurChange))) {
+                s.applied = target;
+                journalDirty_ = true;
+            }
+        });
+    }
+
+    void report(App& app) {
+        if (const auto c = app.detector.takeCatch(); c && options_.onCatch)
+            options_.onCatch({app.exe, app.path, c->durationMs, c->muted});
+    }
+
+    // ------------------------------------------------------------ output capture (fast path)
+    void drainEndpoint(Endpoint& ep) {
+        UINT32 frames = 0;
+        HRESULT hr;
+        while (SUCCEEDED(hr = ep.capture->GetNextPacketSize(&frames)) && frames) {
+            BYTE* data = nullptr;
+            DWORD flags = 0;
+            if (FAILED(hr = ep.capture->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT
+                                         ? BlockLevel{}
+                                         : ep.meter.process(reinterpret_cast<const float*>(data), frames);
+            ep.capture->ReleaseBuffer(frames);
+            react(ep, level);
+        }
+        if (FAILED(hr)) {
+            closeCapture(ep);
+            ep.broken = true;
+            rebuildSoon(500);
+        }
+    }
+
+    void react(Endpoint& ep, const BlockLevel& level) {
+        const auto rise = ep.watch.push(level);
+        if (rise.weighted <= 0 || !settings_.enabled) return;
+        const double riseDb = powerToDb(rise.weighted) + options_.calibrationDb;
+        const double rawDb = powerToDb(rise.raw) + options_.calibrationDb;
+        bool peaksRead = false;
+        for (auto& [pid, app] : apps_) {
+            const State state = app->detector.state();
+            if (!watched(*app) || state == State::Ducked || state == State::Muted) continue;
+            float volume = 0;
+            eachSession(*app, [&](Session& s) { if (s.endpoint == &ep && s.audible()) volume = std::max(volume, s.applied); });
+            if (volume <= 0) continue;
+            const double volumeDb = ampToDb(volume);
+            if (riseDb - volumeDb < app->detector.threshold()) continue;
+
+            // Something got loud. The meters cost a call into Windows each, so
+            // they are only read now, to find out which app it was.
+            if (!std::exchange(peaksRead, true))
+                for (auto& [key, s] : sessions_)
+                    if (s->endpoint == &ep && s->active) readPeak(*s);
+            double mine = kSilenceDb, minePlayed = kSilenceDb, others = kSilenceDb;
+            for (auto& [key, s] : sessions_) {
+                if (s->endpoint != &ep || !s->audible()) continue;
+                const double played = s->peakDb + ampToDb(s->applied);
+                if (s->pid == pid) {
+                    mine = std::max(mine, s->peakDb);
+                    minePlayed = std::max(minePlayed, played);
+                } else {
+                    others = std::max(others, played);
+                }
+            }
+            if (mine < rawDb - volumeDb - 1) continue;               // too quiet to have caused it
+            if (mine < -3 && others > minePlayed - 6) continue;      // cannot tell: leave it to the exact path
+            app->detector.feedFast(now_, riseDb - volumeDb);
+            if (app->detector.active()) {
+                app->detector.update(now_);
+                applyGain(*app);
+            }
+        }
+    }
+
+    void readPeak(Session& s) {
+        float peak = 0;
+        s.peakDb = SUCCEEDED(s.meter->GetPeakValue(&peak)) ? ampToDb(peak) + options_.calibrationDb : kSilenceDb;
+    }
+
+    bool openCapture(Endpoint& ep) {
+        WAVEFORMATEX* format = nullptr;
+        if (FAILED(ep.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                       reinterpret_cast<void**>(ep.client.GetAddressOf()))) ||
+            FAILED(ep.client->GetMixFormat(&format)))
+            return false;
+        const bool ok = isFloat(format) &&
+                        SUCCEEDED(ep.client->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                                                        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                                        kCaptureBuffer, 0, format, nullptr));
+        ep.rate = format->nSamplesPerSec;
+        ep.channels = format->nChannels;
+        CoTaskMemFree(format);
+        if (!ok) return false;
+        ep.event = Handle(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (FAILED(ep.client->SetEventHandle(ep.event.get())) || FAILED(ep.client->GetService(IID_PPV_ARGS(&ep.capture))))
+            return false;
+        ep.meter.configure(ep.rate, ep.channels);
+        ep.watch.reset();
+        return true;
+    }
+
+    void closeCapture(Endpoint& ep) {
+        if (ep.client && ep.running) ep.client->Stop();
+        ep.running = false;
+        ep.capture.Reset();
+        ep.client.Reset();
+        ep.event.reset();
+    }
+
+    // Streams only run while a watched app is playing, so an idle PC stays idle.
+    void manageStreams() {
+        for (auto& ep : endpoints_) ep->wanted = false;
+        for (auto& [pid, app] : apps_) {
+            bool playing = false;
+            eachSession(*app, [&](Session& s) {
+                if (!s.active) return;
+                playing = true;
+                if (watched(*app)) s.endpoint->wanted = true;
+            });
+            if (playing) app->lastPlaying = now_;
+            const bool want = watched(*app) && !options_.disableTaps && now_ - app->lastPlaying < kTapLingerMs;
+            if (want && !app->tapClient && !app->tapPending && playing && now_ >= app->tapRetryAt) requestTap(*app);
+            if (!want && app->tapClient && !app->detector.active()) closeTap(*app);
+        }
+        for (auto& ep : endpoints_) {
+            if (ep->wanted && !ep->running && !options_.disableCapture && now_ >= ep->retryAt) {
+                if ((ep->capture || openCapture(*ep)) && SUCCEEDED(ep->client->Start())) {
+                    ep->running = true;
+                    ep->failures = 0;
+                } else {
+                    closeCapture(*ep);
+                    ++ep->failures;
+                    ep->retryAt = now_ + std::min(1000.0 * ep->failures, 30000.0);
+                }
+            } else if (!ep->wanted && ep->running) {
+                ep->client->Stop();
+                ep->client->Reset();
+                ep->running = false;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ process taps (exact path)
+    void requestTap(App& app) {
+        AUDIOCLIENT_ACTIVATION_PARAMS params{};
+        params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+        params.ProcessLoopbackParams.TargetProcessId = app.pid;
+        params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
+        PROPVARIANT v{};
+        v.vt = VT_BLOB;
+        v.blob.cbSize = sizeof params;
+        v.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
+        app.tapKey = ++lastKey_;
+        const auto handler = Microsoft::WRL::Make<TapActivated>(inbox_, app.tapKey);
+        ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
+        app.tapPending = SUCCEEDED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
+                                                               &v, handler.Get(), &operation));
+        if (!app.tapPending) app.tapRetryAt = now_ + 60000;
+    }
+
+    void openTap(Message& m) {
+        for (auto& [pid, app] : apps_) {
+            if (app->tapKey != m.key || !app->tapPending) continue;
+            app->tapPending = false;
+            app->tapRetryAt = now_ + 60000;
+            if (FAILED(m.result) || !m.client) return;
+            WAVEFORMATEX f{};
+            f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+            f.nChannels = 2;
+            f.nSamplesPerSec = 48000;
+            eachSession(*app, [&](Session& s) { if (s.active) f.nSamplesPerSec = DWORD(s.endpoint->rate); });
+            f.wBitsPerSample = 32;
+            f.nBlockAlign = 8;
+            f.nAvgBytesPerSec = f.nSamplesPerSec * 8;
+            ComPtr<IAudioCaptureClient> capture;
+            if (FAILED(m.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, kCaptureBuffer, 0, &f, nullptr)) ||
+                FAILED(m.client->GetService(IID_PPV_ARGS(&capture))) || FAILED(m.client->Start()))
+                return;
+            app->tapMeter.configure(f.nSamplesPerSec, 2);
+            app->tapClient = std::move(m.client);
+            app->tap = std::move(capture);
+            app->tapMisses = 0;
+            return;
+        }
+    }
+
+    void closeTap(App& app) {
+        if (app.tapClient) app.tapClient->Stop();
+        app.tap.Reset();
+        app.tapClient.Reset();
+        app.tapPending = false;
+        app.tapKey = 0;
+        app.detector.setExactTrusted(false);
+    }
+
+    void drainTap(App& app) {
+        if (!app.tap) return;
+        const float volume = userVolume(app);
+        const double volumeDb = ampToDb(volume) - options_.calibrationDb;
+        UINT32 frames = 0;
+        HRESULT hr;
+        while (SUCCEEDED(hr = app.tap->GetNextPacketSize(&frames)) && frames) {
+            BYTE* data = nullptr;
+            DWORD flags = 0;
+            if (FAILED(hr = app.tap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
+            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT
+                                         ? BlockLevel{}
+                                         : app.tapMeter.process(reinterpret_cast<const float*>(data), frames);
+            app.tap->ReleaseBuffer(frames);
+            if (volume <= 0) continue;
+            if (level.peak > 0) app.lastTapSound = now_;
+            const double block = powerToDb(level.weighted), mean = powerToDb(level.mean);
+            app.detector.feedExact(now_, block <= kSilenceDb ? kSilenceDb : block - volumeDb,
+                                   mean <= kSilenceDb ? kSilenceDb : mean - volumeDb);
+            if (!app.detector.active()) app.levelDb = std::max(mean - volumeDb, app.levelDb - 0.6);
+        }
+        if (FAILED(hr)) closeTap(app);
+    }
+
+    // ------------------------------------------------------------ meters
+    double appPeak(App& app) {
+        double peak = kSilenceDb;
+        eachSession(app, [&](Session& s) {
+            if (!s.audible()) return;
+            readPeak(s);
+            peak = std::max(peak, s.peakDb);
+        });
+        return peak;
+    }
+
+    void feedMeterWhileLowered(App& app) {
+        const bool meterOnly = std::any_of(sessions_.begin(), sessions_.end(), [&](auto& x) {
+            return x.second->pid == app.pid && x.second->active && x.second->endpoint->wanted && !x.second->endpoint->running;
+        });
+        app.detector.setMeterOnly(meterOnly);
+        if (app.detector.exactTrusted() || (!app.detector.active() && !meterOnly) || !watched(app)) return;
+        if (now_ - app.lastMeterFeed < kPassMs - 1) return;
+        app.lastMeterFeed = now_;
+        app.detector.feedMeter(now_, appPeak(app));
+    }
+
+    void periodic() {
+        bool lowered = false;
+        for (auto& [pid, app] : apps_) {
+            lowered |= app->detector.active();
+            if (!watched(*app) || now_ - app->lastPlaying > 1000) {
+                app->levelDb = kSilenceDb;
+                continue;
+            }
+            const double peak = appPeak(*app);
+            if (!app->detector.active()) {
+                // Taps deliver silence for some protected or call streams. Only
+                // rely on one while it hears what the meter hears.
+                if (!app->tap) {
+                    app->detector.setExactTrusted(false);
+                } else if (peak > -45) {
+                    if (now_ - app->lastTapSound < 500) app->tapMisses = 0;
+                    else ++app->tapMisses;
+                    app->detector.setExactTrusted(app->tapMisses < 3 && app->lastTapSound > 0);
+                }
+                app->detector.feedMeter(now_, peak);
+            }
+            if (!app->detector.exactTrusted() || app->detector.active()) app->levelDb = peak - 10;
+        }
+        if (lowered != lowered_) {
+            lowered_ = lowered;
+            if (options_.onLowered) options_.onLowered(lowered);
+        }
+        std::vector<AppView> view;
+        for (auto& [pid, app] : apps_)
+            view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->detector.state(),
+                            now_ - app->lastPlaying < 1000, app->levelDb, app->detector.threshold()});
+        std::lock_guard lock(mutex_);
+        view_ = std::move(view);
+    }
+
+    // ------------------------------------------------------------ journal
+    void saveJournal(bool leaving = false) {
+        if (!journalDirty_ && !leaving) return;
+        journalDirty_ = false;
+        Journal j = withPending(pending_);
+        for (auto& e : j.entries) e.lowered = true;
+        bool allBack = true;
+        for (auto& [key, s] : sessions_) {
+            allBack &= !s->lowered();
+            if (leaving && !s->lowered()) continue;
+            const auto same = std::find_if(j.entries.begin(), j.entries.end(), [&](auto& e) { return e.id == s->id; });
+            const JournalEntry entry{s->id, std::clamp(s->userVolume, 0.f, 1.f), std::clamp(s->applied, 0.f, 1.f), s->lowered()};
+            if (same == j.entries.end()) j.entries.push_back(entry);
+            else if (entry.lowered && !same->lowered) *same = entry;
+        }
+        j.clean = leaving && allBack;
+        store_->submit(std::move(j));
+    }
+
+    EngineOptions options_;
+    EngineSettings settings_;
+    std::shared_ptr<Inbox> inbox_;
+    std::thread thread_;
+    std::atomic<bool> stop_{false}, restore_{false}, viewing_{false};
+    mutable std::mutex mutex_;
+    std::optional<EngineSettings> nextSettings_;
+    std::vector<AppView> view_;
+
+    // Engine thread only.
+    double now_ = 0;
+    uint64_t lastKey_ = 0;
+    ComPtr<IMMDeviceEnumerator> enumerator_;
+    ComPtr<DeviceEvents> deviceEvents_;
+    std::vector<std::unique_ptr<Endpoint>> endpoints_;
+    std::map<uint64_t, std::unique_ptr<Session>> sessions_;
+    std::map<DWORD, std::unique_ptr<App>> apps_;
+    std::unique_ptr<JournalStore> store_;
+    std::vector<JournalEntry> pending_;
+    std::vector<std::string> settled_;
+    bool cleanStart_ = true;
+    bool journalDirty_ = true;
+    double rebuildAt_ = kNever;
+    bool lowered_ = false;
+    Handle timer_;
+};
+
+AudioEngine::AudioEngine() = default;
+AudioEngine::~AudioEngine() { stop(); }
+
+void AudioEngine::start(EngineOptions options, EngineSettings settings) {
+    stop();
+    impl_ = std::make_unique<Impl>();
+    impl_->start(std::move(options), std::move(settings));
+}
+void AudioEngine::stop() {
+    if (impl_) impl_->stop();
+    impl_.reset();
+}
+void AudioEngine::apply(EngineSettings settings) { if (impl_) impl_->apply(std::move(settings)); }
+void AudioEngine::restoreAll() { if (impl_) impl_->restoreAll(); }
+void AudioEngine::setViewing(bool viewing) { if (impl_) impl_->setViewing(viewing); }
+std::vector<AppView> AudioEngine::view() const { return impl_ ? impl_->view() : std::vector<AppView>{}; }
+
+// ================================================================ recovery without an engine
+
+void recoverVolumes(const std::wstring& journalPath) {
+    // The engine restores on connect and rewrites the journal on stop. Running
+    // it switched off does exactly that and nothing else.
+    AudioEngine engine;
+    EngineSettings off;
+    off.enabled = false;
+    engine.start({.journalPath = journalPath}, off);
+    engine.stop();
+}
+
+}  // namespace ae

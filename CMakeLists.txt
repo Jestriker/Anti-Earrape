@@ -21,8 +21,15 @@ add_library(ae_core STATIC
   src/core/levels.cpp src/core/policy.cpp src/core/detector.cpp src/core/journal.cpp)
 target_include_directories(ae_core PUBLIC src)
 
+add_library(ae_engine STATIC
+  src/engine/audio_engine.cpp src/engine/journal_store.cpp src/engine/file.cpp)
+target_link_libraries(ae_engine PUBLIC ae_core ole32 avrt mmdevapi)
+
 add_executable(replay EXCLUDE_FROM_ALL tests/replay.cpp)
 target_link_libraries(replay PRIVATE ae_core)
+
+add_executable(e2e EXCLUDE_FROM_ALL tests/e2e.cpp)
+target_link_libraries(e2e PRIVATE ae_engine advapi32 user32 winmm)
 
 enable_testing()
 add_executable(unit tests/unit.cpp)
