@@ -11,6 +11,7 @@
 #include <avrt.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -133,8 +134,8 @@ std::wstring self() {
 struct Process {
     Handle handle;
     DWORD pid = 0;
-    explicit Process(const std::wstring& arguments) {
-        std::wstring command = L"\"" + self() + L"\" " + arguments;
+    explicit Process(const std::wstring& arguments, const std::wstring& program = self()) {
+        std::wstring command = L"\"" + program + L"\" " + arguments;
         STARTUPINFOW si{sizeof si};
         PROCESS_INFORMATION pi{};
         if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) std::exit(4);
@@ -142,8 +143,8 @@ struct Process {
         handle = Handle(pi.hProcess);
         pid = pi.dwProcessId;
     }
-    void kill() {
-        TerminateProcess(handle.get(), 1);
+    void kill(UINT exitCode = 1) {
+        TerminateProcess(handle.get(), exitCode);
         WaitForSingleObject(handle.get(), 3000);
     }
     ~Process() { kill(); }
@@ -257,9 +258,30 @@ auto isMuted = [](float v) { return v < 0.0001f; };
 // detector wants 2.5 ms of loud signal, so 12.5 ms is the worst case by design.
 constexpr double kWorstLeakMs = 13;
 
-void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int rounds) {
+// Fills one CPU core and moves this process, engine included, onto that core.
+struct BusyCore {
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+    DWORD_PTR before = 0, system = 0;
+    BusyCore() {
+        GetProcessAffinityMask(GetCurrentProcess(), &before, &system);
+        constexpr DWORD_PTR kThirdCore = 4;
+        if (before & kThirdCore) SetProcessAffinityMask(GetCurrentProcess(), kThirdCore);
+        for (int i = 0; i < 3; ++i)
+            threads.emplace_back([this] { volatile unsigned x = 0; while (!stop) x = x + 1; });
+    }
+    ~BusyCore() {
+        stop = true;
+        for (auto& t : threads) t.join();
+        SetProcessAffinityMask(GetCurrentProcess(), before);
+    }
+};
+
+void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int rounds, bool busy = false) {
     App app(std::wstring(L"ae_e2e_") + title);
     app.volume->SetMasterVolume(kUserVolume, nullptr);
+    std::optional<BusyCore> load;
+    if (busy) load.emplace();
     AudioEngine engine;
     auto o = options(app, tempJournal(title));
     o.disableTaps = !taps;
@@ -335,6 +357,28 @@ void user() {
     EXPECT(app.waitFor([](float v) { return near_(v, 0.3f); }, 100), "'restore now' works (%.3f)", app.level());
     Sleep(1600);
     app.waitFor(isLow, 200);
+    auto off = voice();
+    off.modes[L"e2e.exe"] = Mode::Off;
+    engine.apply(off);
+    EXPECT(app.waitFor([](float v) { return near_(v, 0.3f); }, 100), "choosing 'leave alone' gives it back (%.3f)", app.level());
+    engine.apply(voice());
+    const double t0 = nowMs();
+    const bool caught = app.waitFor(isLow, 1000);
+    EXPECT(caught, "protection starts again in the middle of a blast (%.0f ms)", nowMs() - t0);
+    off = voice();
+    off.enabled = false;
+    int stayed = 0;
+    for (const int delay : {0, 0, 5, 10, 20, 40, 80, 300}) {
+        Sleep(delay);
+        engine.apply(off);
+        app.waitFor([](float v) { return near_(v, 0.3f); }, 100);
+        bool low = false;  // audio still in the pipe must not turn it down again
+        for (int i = 0; i < 60; ++i, Sleep(4)) low |= isLow(app.level());
+        stayed += !low;
+        engine.apply(voice());
+        app.waitFor(isLow, 1000);
+    }
+    EXPECT(stayed == 8, "switching protection off gives it back for good (%d of 8)", stayed);
     engine.stop();
     EXPECT(near_(app.level(), 0.3f), "quitting during a blast gives the volume back (%.3f)", app.level());
 }
@@ -408,6 +452,87 @@ void crash() {
     }
 }
 
+std::vector<DWORD> childrenOf(DWORD parent) {
+    std::vector<DWORD> out;
+    Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W e{sizeof e};
+    for (BOOL ok = Process32FirstW(list.get(), &e); ok; ok = Process32NextW(list.get(), &e))
+        if (e.th32ParentProcessID == parent) out.push_back(e.th32ProcessID);
+    return out;
+}
+
+// The finished program with its guard process, killed in every way.
+void program() {
+    const std::wstring exe = (std::filesystem::path(self()).parent_path() / L"Anti-Earrape.exe").wstring();
+    if (!std::filesystem::exists(exe)) { std::puts("  skipped: Anti-Earrape.exe is not built"); return; }
+    App app(L"ae_e2e_program");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const auto data = std::filesystem::path(tempJournal(L"program")).parent_path() / L"program";
+    std::filesystem::remove_all(data);
+    const std::wstring common = L" --data \"" + data.wstring() + L"\" --only " + std::to_wstring(app.process->pid) + L" --calibrate 60";
+    const std::wstring start = L"--startup" + common;
+    const auto quit = [&] {
+        Process q(L"--quit" + common, exe);
+        WaitForSingleObject(q.handle.get(), 6000);
+        DWORD code = 1;
+        GetExitCodeProcess(q.handle.get(), &code);
+        return code == 0;
+    };
+    const auto blast = [&] {
+        app.play(Blast);
+        return app.waitFor(isLow, 400);
+    };
+    const auto timeToRestore = [&] {
+        const double t0 = nowMs();
+        return app.waitFor(isUser, 3000) ? nowMs() - t0 : -1;
+    };
+    double ms = 0;
+    {
+        Process main(start, exe);
+        Sleep(1200);
+        EXPECT(blast(), "the program lowers a blast (%.4f)", app.level());
+        main.kill(1);
+        ms = timeToRestore();
+        EXPECT(ms >= 0, "killed in Task Manager: the guard gives the volume back (%.0f ms)", ms);
+        Sleep(300);
+        EXPECT(isUser(app.level()), "and does not start the program again (%.3f)", app.level());
+    }
+    app.play(Speech);
+    {
+        Process main(start, exe);
+        Sleep(1200);
+        blast();
+        main.kill(0xC0000005);
+        ms = timeToRestore();
+        EXPECT(ms >= 0, "crashed: the guard gives the volume back (%.0f ms)", ms);
+        EXPECT(app.waitFor(isLow, 2000), "and starts the program again, which carries on (%.4f)", app.level());
+        EXPECT(quit(), "the program can be told to quit");
+        EXPECT(isUser(app.level()), "and gives the volume back on the way out (%.3f)", app.level());
+    }
+    app.play(Speech);
+    {
+        Process main(start, exe);
+        Sleep(1200);
+        blast();
+        for (const DWORD guard : childrenOf(main.pid)) {
+            Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, guard));
+            TerminateProcess(h.get(), 1);
+            WaitForSingleObject(h.get(), 1000);
+        }
+        main.kill(1);
+        Sleep(400);
+        EXPECT(isLow(app.level()), "program and guard gone at once, as in a power cut: stays low (%.4f)", app.level());
+        app.play(Speech);
+        Sleep(200);
+        Process again(start, exe);
+        ms = timeToRestore();
+        EXPECT(ms >= 0, "until the program starts again (%.0f ms after launch)", ms);
+        quit();
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(data, ignored);
+}
+
 void cost() {
     App app(L"ae_e2e_cost");
     app.volume->SetMasterVolume(kUserVolume, nullptr);
@@ -453,7 +578,8 @@ int wmain(int argc, wchar_t** argv) {
         {L"latency", [] { latency(L"latency", true, true, kWorstLeakMs, 12); }},
         {L"notaps", [] { latency(L"notaps", false, true, kWorstLeakMs, 5); }},
         {L"nocapture", [] { latency(L"nocapture", true, false, 75, 5); }},
-        {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"cost", cost}};
+        {L"busy", [] { latency(L"busy", true, true, kWorstLeakMs + 10, 6, true); }},
+        {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"cost", cost}};
     for (auto& [name, run] : all) {
         if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](auto a) { return !wcscmp(a, name); })) continue;
         std::printf("%ls\n", name);

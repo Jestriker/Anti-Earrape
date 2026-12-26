@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <cstring>
 
+#include "app/logic.h"
 #include "check.h"
 #include "core/detector.h"
 #include "core/journal.h"
 #include "core/levels.h"
 #include "core/policy.h"
+#include "engine/settings.h"
 #include "signals.h"
 
 using namespace ae;
@@ -468,4 +470,77 @@ TEST("journal: power lost in the instant before the state was written") {
 TEST("journal: a fade that was cut short is restored") {
     const JournalEntry e{kId, 0.8f, 0.31f, true};
     CHECK(shouldRestore(e, false, 0.31f, 0.05f, 0.00001f));
+}
+
+// ---------------------------------------------------------------- app
+TEST("app: settings survive a round trip") {
+    EngineSettings s;
+    s.enabled = false;
+    s.sensitivity = Sensitivity::Strict;
+    s.duckPercent = 2.5;
+    s.modes[L"discord.exe"] = Mode::Voice;
+    s.modes[L"\u6e38\u620f=1.exe"] = Mode::Off;
+    CHECK(parseSettings(serializeSettings(s)) == s);
+}
+TEST("app: a missing or damaged settings file keeps protection on") {
+    CHECK(parseSettings("") == EngineSettings{});
+    const auto s = parseSettings("\xef\xbb\xbfgarbage\r\nenabled\nduck = banana\nduck = 900\nsensitivity = strict\r\nfuture = 1\nmode. = off\n");
+    CHECK(s.enabled);
+    CHECK_NEAR(s.duckPercent, 5, 1e-9);
+    CHECK(s.sensitivity == Sensitivity::Strict);
+    CHECK(s.modes.empty());
+}
+TEST("app: automatic modes are not written to the settings file") {
+    EngineSettings s;
+    s.modes[L"a.exe"] = Mode::Auto;
+    CHECK(serializeSettings(s).find("a.exe") == std::string::npos);
+}
+TEST("app: the guard restores after a kill and also restarts after a crash") {
+    CHECK(afterExit(0, 5000, 0, false) == AfterExit::Nothing);
+    CHECK(afterExit(1, 5000, 0, false) == AfterExit::Restore);           // Task Manager: the user wanted it gone
+    CHECK(afterExit(0xC0000005, 5000, 0, false) == AfterExit::Restart);  // access violation
+    CHECK(afterExit(0xC0000409, 5000, 2, false) == AfterExit::Restart);
+}
+TEST("app: the guard gives up on a crash loop but forgives old crashes") {
+    CHECK(afterExit(0xC0000005, 5000, 3, false) == AfterExit::Restore);
+    CHECK(afterExit(0xC0000005, 3600000, 3, false) == AfterExit::Restart);
+}
+TEST("app: the guard never restarts anything while Windows shuts down") {
+    CHECK(afterExit(0xC000013A, 5000, 0, true) == AfterExit::Restore);
+}
+TEST("app: the Task Manager startup switch is respected") {
+    CHECK(startupApproved({}));
+    CHECK(startupApproved({2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}));
+    CHECK(startupApproved({6, 0, 0, 0}));
+    CHECK(!startupApproved({3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}));
+}
+TEST("app: processes of one program share a row and playing programs come first") {
+    AppView quiet{L"discord.exe", L"d", Mode::Auto, Profile::Voice, State::Idle, false, -200, -12};
+    AppView loud{L"discord.exe", L"d", Mode::Auto, Profile::Voice, State::Ducked, true, -5, -14};
+    AppView idle{L"a.exe", L"a", Mode::Auto, Profile::Game, State::Idle, false, -200, -6};
+    const auto rows = groupByProgram({idle, quiet, loud});
+    CHECK(rows.size() == 2);
+    CHECK(rows[0].exe == L"discord.exe" && rows[0].playing && rows[0].state == State::Ducked);
+    CHECK_NEAR(rows[0].levelDb, -5, 1e-9);
+    CHECK_NEAR(rows[0].thresholdDb, -14, 1e-9);
+    CHECK(rows[1].exe == L"a.exe");
+}
+TEST("app: the level bar runs from quiet to full scale") {
+    CHECK_NEAR(meterPosition(-200), 0, 1e-9);
+    CHECK_NEAR(meterPosition(0), 1, 1e-9);
+    CHECK_NEAR(meterPosition(6), 1, 1e-9);
+    CHECK(meterPosition(-9) > meterPosition(-16));
+}
+TEST("app: wording") {
+    CHECK(agoText(4000) == L"just now");
+    CHECK(agoText(61000) == L"1 min ago");
+    CHECK(agoText(3 * 3600e3) == L"3 h ago");
+    CHECK(agoText(50 * 3600e3) == L"2 days ago");
+    CHECK(statusText({.enabled = true, .playing = 0}) == L"Ready. Nothing is playing");
+    CHECK(statusText({.enabled = true, .playing = 1}) == L"Guarding 1 app");
+    CHECK(statusText({.enabled = true, .playing = 3}) == L"Guarding 3 apps");
+    CHECK(statusText({.enabled = true, .playing = 3, .holding = L"Discord"}) == L"Turning down Discord");
+    CHECK(statusText({.enabled = true, .playing = 3, .holding = L"Discord", .silenced = true}) == L"Silencing Discord");
+    CHECK(statusText({.enabled = true, .pauseLeftMs = 61000, .playing = 3}) == L"Paused for 2 min");
+    CHECK(statusText({.enabled = false, .playing = 3}) == L"Protection is off");
 }

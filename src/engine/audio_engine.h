@@ -12,17 +12,9 @@
 
 #include "core/detector.h"
 #include "core/policy.h"
+#include "engine/settings.h"
 
 namespace ae {
-
-struct EngineSettings {
-    bool enabled = true;
-    Sensitivity sensitivity = Sensitivity::Balanced;
-    double duckPercent = 5;                 // volume kept while lowered
-    std::map<std::wstring, Mode> modes;     // by lower-case program name
-
-    bool operator==(const EngineSettings&) const = default;
-};
 
 struct CatchEvent {
     std::wstring exe, path;

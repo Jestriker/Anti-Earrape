@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: LicenseRef-Anti-Earrape-Personal-Use-1.0
+// Copyright (c) 2026 Jestriker. Free for personal use only. See LICENSE.
+#include <winver.h>
+
+#include "app/resource.h"
+#include "app/version.h"
+
+IDI_APP    ICON "../../res/app.ico"
+IDI_ACTIVE ICON "../../res/tray_active.ico"
+IDI_OFF    ICON "../../res/tray_off.ico"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION AE_VERSION_NUMBERS
+PRODUCTVERSION AE_VERSION_NUMBERS
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "Jestriker"
+      VALUE "FileDescription", "Anti-Earrape"
+      VALUE "FileVersion", AE_VERSION
+      VALUE "InternalName", "Anti-Earrape"
+      VALUE "LegalCopyright", "Copyright (c) 2026 Jestriker. Free for personal use only."
+      VALUE "OriginalFilename", "Anti-Earrape.exe"
+      VALUE "ProductName", "Anti-Earrape"
+      VALUE "ProductVersion", AE_VERSION
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

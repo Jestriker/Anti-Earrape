@@ -23,7 +23,7 @@ constexpr float kSameVolume = 0.0015f;
 constexpr double kPassMs = 10;
 constexpr double kPeriodicMs = 200, kViewingMs = 50;
 constexpr double kRescanMs = 30000;
-constexpr double kTapLingerMs = 5000;
+constexpr double kTapLingerMs = 5000, kTapRetryMs = 60000;
 constexpr double kNever = 1e18;
 constexpr size_t kMaxPending = 200;
 constexpr REFERENCE_TIME kCaptureBuffer = 2'000'000;  // 200 ms
@@ -520,6 +520,7 @@ private:
         t.duckGain = std::clamp(settings_.duckPercent, 1.0, 50.0) / 100;
         app.detector.setTuning(t);
         if (!watched(app)) {
+            closeTap(app);  // or what it still holds would turn the app down again
             app.detector.release(now_);
             applyGain(app);
         }
@@ -707,14 +708,14 @@ private:
         ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
         app.tapPending = SUCCEEDED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
                                                                &v, handler.Get(), &operation));
-        if (!app.tapPending) app.tapRetryAt = now_ + 60000;
+        if (!app.tapPending) app.tapRetryAt = now_ + kTapRetryMs;
     }
 
     void openTap(Message& m) {
         for (auto& [pid, app] : apps_) {
             if (app->tapKey != m.key || !app->tapPending) continue;
             app->tapPending = false;
-            app->tapRetryAt = now_ + 60000;
+            app->tapRetryAt = now_ + kTapRetryMs;  // unless everything below works
             if (FAILED(m.result) || !m.client) return;
             WAVEFORMATEX f{};
             f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
@@ -732,6 +733,7 @@ private:
             app->tapClient = std::move(m.client);
             app->tap = std::move(capture);
             app->tapMisses = 0;
+            app->tapRetryAt = 0;  // it works: reopen at once whenever the app plays again
             return;
         }
     }
@@ -766,7 +768,10 @@ private:
                                    mean <= kSilenceDb ? kSilenceDb : mean - volumeDb);
             if (!app.detector.active()) app.levelDb = std::max(mean - volumeDb, app.levelDb - 0.6);
         }
-        if (FAILED(hr)) closeTap(app);
+        if (FAILED(hr)) {
+            closeTap(app);
+            app.tapRetryAt = now_ + 2000;
+        }
     }
 
     // ------------------------------------------------------------ meters
@@ -812,7 +817,9 @@ private:
                 }
                 app->detector.feedMeter(now_, peak);
             }
-            if (!app->detector.exactTrusted() || app->detector.active()) app->levelDb = peak - 10;
+            // For display. Blasts are squashed flat, so their peak is their loudness.
+            if (app->detector.active()) app->levelDb = peak;
+            else if (!app->detector.exactTrusted()) app->levelDb = peak - 10;
         }
         if (lowered != lowered_) {
             lowered_ = lowered;
