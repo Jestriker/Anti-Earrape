@@ -1,0 +1,11 @@
+name: Permission request
+description: Ask to use Anti-Earrape for something other than personal use
+labels: [permission]
+body:
+  - type: textarea
+    id: use
+    attributes:
+      label: What would you like to do with it?
+      description: Say who you are, what the product or project is, and which parts you want to use. Issues are public.
+    validations:
+      required: true

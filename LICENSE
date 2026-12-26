@@ -1,0 +1,118 @@
+Anti-Earrape Personal Use License, version 1.0
+SPDX-License-Identifier: LicenseRef-Anti-Earrape-Personal-Use-1.0
+
+Copyright (c) 2026 Jestriker (the "Licensor").
+All rights reserved except as stated below.
+
+Asking for permission: open an issue at
+https://github.com/Jestriker/Anti-Earrape/issues
+
+IN SHORT (this summary is not part of the license): use it for free on your own
+computer for your own private purposes. For anything else, such as selling it,
+sharing copies, using it at work or putting any of it into another app or
+product, get the Licensor's written permission first.
+
+
+1. Definitions
+
+"Software" means the Anti-Earrape source code, binaries, documentation and
+assets in this repository, and every release of them.
+
+"You" means one natural person using the Software.
+
+"Personal Use" means running the Software on computers you own or are
+personally allowed to use, for your own private, non-commercial purposes, and
+reading its source code to learn from it. Running it on your own PC while you
+play games, chat, or stream for fun is Personal Use. Use by or for a company,
+organization, school, charity, government body or other entity, use in the
+course of business or employment, use to provide a service to others, and use
+in return for payment are not Personal Use.
+
+"Permission" means a written grant from the Licensor that names you and the
+permitted use. A reply by the Licensor in an issue of the official repository
+counts as written.
+
+
+2. What you may do without asking
+
+Subject to this license you get a free, worldwide, non-exclusive,
+non-transferable, non-sublicensable license to download, build, install and run
+the Software for Personal Use, to modify it privately for your own Personal
+Use, and to keep private backup copies for the same use.
+
+
+3. What needs Permission first
+
+Without Permission you may not:
+
+(a) sell, rent, lease or license the Software, or charge for it or for access
+    to it;
+(b) use the Software for any purpose other than Personal Use, including any
+    business or commercial purpose;
+(c) publish, upload, host, share or otherwise distribute the Software or any
+    part of it, in source or binary form, modified or not, including in
+    installers, bundles, package managers, mirrors and app stores;
+(d) use, include or integrate the Software, its code or its assets in any other
+    product, app, service, library, plug-in, mod or project, or create
+    derivative works for anything other than your own Personal Use;
+(e) remove or change copyright, license or attribution notices;
+(f) use the Licensor's name or the Software's name or icon to brand something
+    else or to suggest endorsement.
+
+Modified versions stay under this license.
+
+
+4. GitHub
+
+While the Software is hosted publicly on GitHub, you may view it and fork it
+within GitHub as GitHub's Terms of Service allow. That covers viewing and
+forking within GitHub only. It gives no right to run, distribute or use the
+Software beyond sections 2 and 3, and forks stay under this license.
+
+
+5. Contributions
+
+If you submit code, text or other material for inclusion in the Software, you
+confirm that you have the right to do so, and you grant the Licensor a
+perpetual, worldwide, irrevocable, royalty-free, non-exclusive license, with
+the right to sublicense, to use, copy, modify, distribute and relicense it
+under any terms, including commercial ones. You keep your own copyright.
+
+
+6. Ownership
+
+The Licensor keeps all rights not expressly granted here. Nothing is granted by
+implication, estoppel or otherwise.
+
+
+7. Termination
+
+Your license ends automatically if you break its terms. The first time, it
+continues if you fully fix the breach within 32 days after the Licensor tells
+you about it. When it ends, stop using the Software and delete all copies.
+Sections 3 to 6 and 8 to 10 stay in force.
+
+
+8. No warranty
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING ANY WARRANTY OF MERCHANTABILITY, FITNESS FOR A PARTICULAR
+PURPOSE OR NON-INFRINGEMENT, OR THAT IT WILL DETECT OR PREVENT LOUD SOUNDS,
+PROTECT HEARING OR EQUIPMENT, OR RESTORE VOLUMES IN EVERY CASE. The Software
+changes the volume of other programs. You use it at your own risk.
+
+
+9. Limitation of liability
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE LICENSOR IS NOT LIABLE FOR ANY
+DIRECT, INDIRECT, INCIDENTAL, SPECIAL OR CONSEQUENTIAL DAMAGES, INCLUDING LOSS
+OF HEARING, HARDWARE, DATA OR PROFITS, ARISING FROM THE SOFTWARE OR THIS
+LICENSE, EVEN IF ADVISED THAT THEY ARE POSSIBLE. Nothing in this license
+excludes liability that cannot be excluded by law.
+
+
+10. General
+
+If a term cannot be enforced, the rest stays in force. Not enforcing a term is
+not a waiver. The Licensor may publish new versions of this license; a release
+you already have stays under the version it came with.

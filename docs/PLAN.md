@@ -16,11 +16,11 @@
 
 ## Tasks
 
-- [ ] 1. `core/levels`: K-weighted block loudness. Tests: 1 kHz sine and square levels, onset late in a block, silence, mono and multichannel.
-- [ ] 2. `core/policy`: app profile from program name, thresholds per profile and sensitivity.
-- [ ] 3. `core/detector`: the state machine. Tests: each state change, false alarm, spam, creeping level, no exact data, user override; speech, music and gunshot simulations.
-- [ ] 4. `core/journal`: text format with checksum, and the decision "restore or leave alone". Tests: round trip, corrupt file, each recovery case.
-- [ ] 5. `engine`: devices, sessions, taps, journal writer, recovery. `tests/e2e.cpp` against a real device with inaudible signals.
-- [ ] 6. `app`: tray, panel, settings, start with Windows, guard process, single instance.
-- [ ] 7. License, README, CI, release workflow.
+- [x] 1. `core/levels`: K-weighted block loudness. Tests: 1 kHz sine and square levels, onset late in a block, silence, mono and multichannel.
+- [x] 2. `core/policy`: app profile from program name, thresholds per profile and sensitivity.
+- [x] 3. `core/detector`: the state machine. Tests: each state change, false alarm, spam, creeping level, no exact data, user override; speech, music and gunshot simulations.
+- [x] 4. `core/journal`: text format with checksum, and the decision "restore or leave alone". Tests: round trip, corrupt file, each recovery case.
+- [x] 5. `engine`: devices, sessions, taps, journal writer, recovery. `tests/e2e.cpp` against a real device with inaudible signals.
+- [x] 6. `app`: tray, panel, settings, start with Windows, guard process, single instance.
+- [x] 7. License, README, CI, release workflow.
 - [ ] 8. End-to-end runs, crash tests, CPU and memory measurement, review.

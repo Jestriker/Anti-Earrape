@@ -1,0 +1,25 @@
+name: False alarm, missed blast or bug
+description: It turned down something it should not have, missed something, or misbehaved
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What were you hearing, and what did Anti-Earrape do?
+    validations:
+      required: true
+  - type: input
+    id: app
+    attributes:
+      label: Which app was it?
+      placeholder: Discord
+  - type: input
+    id: settings
+    attributes:
+      label: Sensitivity, and the app's mode
+      placeholder: Balanced, Voice
+  - type: input
+    id: version
+    attributes:
+      label: Anti-Earrape and Windows version
+      placeholder: 1.0.0, Windows 11 24H2

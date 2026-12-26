@@ -30,7 +30,8 @@ Microsoft does not document most of these. They were measured on Windows 11 (bui
 | Process loopback vs. session volume | Read **after** volume, arrives about 40 ms late |
 | Endpoint loopback event | Fires on every engine pass (10 ms) with that pass's samples |
 | Session volume change | Applies in about 0.1 ms to the next pass, with no fade |
-| Audio that gets through when reacting on the same pass | median 4.7 ms, worst 9.8 ms |
+| Audio that gets through when reacting on the same pass | median 4.7 ms, worst 9.8 ms, plus the time needed to recognise a blast (2.5 ms) |
+| The finished engine, 12 blasts at random moments | median 8.5 ms, worst 12.1 ms |
 | Reacting by polling every 2 or 5 ms instead | Same leak, more wake-ups |
 | Forcing a 7 ms engine period | No better, so there is no "turbo mode" |
 | Volume 0.00001 (-100 dB) | Silent, and the app's samples can still be analysed |
@@ -74,6 +75,6 @@ If the user moves an app's slider while it is turned down, the user wins: that b
 | Approach | Why not |
 |---|---|
 | Virtual audio driver or APO with look-ahead | Zero leak, but needs a signed driver, can break audio and worries anti-cheat |
-| Process loopback only | About 36 ms of blast gets through instead of about 5 ms |
+| Process loopback only | About 36 ms of blast gets through instead of about 8 ms |
 | Peak meter only | Cannot tell a loud song from a distorted blast |
 | **Engine-tick fast path + exact path (chosen)** | Fastest possible without a driver, and accurate |

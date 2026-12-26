@@ -1,0 +1,36 @@
+# Push a tag such as v1.0.0 to get a draft release with the program attached.
+# Nothing is public until the draft is published by hand.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  draft:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version in CMakeLists.txt
+        shell: bash
+        run: grep -q "project(AntiEarrape VERSION ${GITHUB_REF_NAME#v} " CMakeLists.txt
+      - name: Build and test
+        run: |
+          cmake -B build -A x64
+          cmake --build build --config Release --parallel --target app unit
+          ctest --test-dir build -C Release --output-on-failure --timeout 60
+      - name: Create the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out
+          cp build/Release/Anti-Earrape.exe LICENSE out/
+          (cd out && sha256sum Anti-Earrape.exe > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" out/* --draft --generate-notes --title "Anti-Earrape ${GITHUB_REF_NAME#v}"
