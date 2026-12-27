@@ -30,7 +30,7 @@ Windows remembers the volume of every app, so a crash at the wrong moment could 
 
 ## Install
 
-Download `Anti-Earrape.exe` from [Releases](https://github.com/Jestriker/Anti-Earrape/releases) once one is published, or [build it](#build-it-yourself). Put the file in a folder where it can stay, and run it. There is no installer and it does not need administrator rights.
+Download `Anti-Earrape.exe` from [Releases](https://github.com/Jestriker/Anti-Earrape/releases/latest), or [build it](#build-it-yourself). Put the file in a folder where it can stay, and run it. There is no installer and it does not need administrator rights.
 
 It starts with Windows by default. The switch is on the panel, which opens when you click the tray icon.
 
