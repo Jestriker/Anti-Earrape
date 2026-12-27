@@ -45,7 +45,7 @@ int failed = 0;
 #define MUST(hr) \
     do { const HRESULT h_ = (hr); if (FAILED(h_)) { std::printf("%s failed: 0x%08lx\n", #hr, h_); std::exit(3); } } while (0)
 
-enum Sound : LONG { Speech, Blast, Quiet, Quit };
+enum Sound : LONG { Speech, Blast, Quiet, Quit, SofterBlast, Hum };
 struct Shared {
     volatile LONG sound;
     volatile LONG offset;  // start the next sound this many samples into a buffer
@@ -85,7 +85,9 @@ ComPtr<IMMDevice> testDevice() {
 
 int player(const std::wstring& name) {
     Mapping map(name);
-    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000)};
+    sig::Signal softer = sig::blast(1000);  // stays 4 dB below full scale
+    for (float& x : softer) x *= 0.6f;
+    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000), {}, softer, sig::sine(220, 0.32, 1000)};
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> render;
     MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
@@ -125,6 +127,30 @@ int player(const std::wstring& name) {
     return 0;
 }
 
+// Listens to the whole output, as clip recorders do. Windows shows it in the
+// mixer as if it were playing everything it hears.
+int recorder(const std::wstring& name) {
+    Mapping map(name);
+    ComPtr<IAudioClient> client;
+    ComPtr<IAudioCaptureClient> capture;
+    MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
+    WAVEFORMATEX* f = nullptr;
+    MUST(client->GetMixFormat(&f));
+    MUST(client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 10'000'000, 0, f, nullptr));
+    MUST(client->GetService(IID_PPV_ARGS(&capture)));
+    client->Start();
+    map.shared->started = 1;
+    while (map.shared->sound != Quit) {
+        Sleep(10);
+        BYTE* data = nullptr;
+        UINT32 n = 0;
+        DWORD flags = 0;
+        while (SUCCEEDED(capture->GetNextPacketSize(&n)) && n && SUCCEEDED(capture->GetBuffer(&data, &n, &flags, nullptr, nullptr)))
+            capture->ReleaseBuffer(n);
+    }
+    return 0;
+}
+
 std::wstring self() {
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -152,18 +178,18 @@ struct Process {
 
 // The player process plus direct access to its Windows mixer volume.
 struct App {
-    std::wstring name;
+    std::wstring name, role;
     Mapping map;
     std::unique_ptr<Process> process;
     ComPtr<IAudioSessionManager2> manager;
     ComPtr<ISimpleAudioVolume> volume;
 
-    explicit App(std::wstring n) : name(std::move(n)), map(name) { open(); }
+    explicit App(std::wstring n, std::wstring r = L"player ") : name(std::move(n)), role(std::move(r)), map(name) { open(); }
     ~App() { if (volume) volume->SetMasterVolume(1, nullptr); }
     void open() {
         map.shared->sound = Speech;
         map.shared->started = 0;
-        process = std::make_unique<Process>(L"player " + name);
+        process = std::make_unique<Process>(role + name);
         for (int i = 0; i < 300 && !map.shared->started; ++i) Sleep(10);
         for (int i = 0; i < 100 && !find(); ++i) Sleep(20);
         if (!volume) { std::puts("the player has no audio session"); std::exit(5); }
@@ -224,23 +250,24 @@ struct Recorder {
         }
     }
     // Time at (nearly) full blast level. Speech peaks at 0.35 * 0.8.
-    double loudMs() const {
-        return 1000.0 * double(std::count_if(samples.begin(), samples.end(), [](float x) { return std::fabs(x) > 0.55f; })) / f->nSamplesPerSec;
+    double loudMs(float limit = 0.55f) const {
+        return 1000.0 * double(std::count_if(samples.begin(), samples.end(), [&](float x) { return std::fabs(x) > limit; })) / f->nSamplesPerSec;
     }
 };
 
 EngineOptions options(const App& app, const std::wstring& journal) {
     EngineOptions o;
     o.journalPath = journal;
-    o.onlyPid = app.process->pid;
+    o.onlyPids = {app.process->pid};
     o.calibrationDb = kCalibrationDb;
     return o;
 }
-EngineSettings voice() {
+EngineSettings as(Mode mode) {
     EngineSettings s;
-    s.modes[L"e2e.exe"] = Mode::Voice;
+    s.modes[L"e2e.exe"] = mode;
     return s;
 }
+EngineSettings voice() { return as(Mode::Voice); }
 std::wstring tempJournal(const wchar_t* scenario) {
     const auto dir = std::filesystem::temp_directory_path() / (L"ae-e2e-" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(dir);
@@ -277,7 +304,7 @@ struct BusyCore {
     }
 };
 
-void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int rounds, bool busy = false) {
+void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int rounds, bool busy = false, Mode mode = Mode::Voice) {
     App app(std::wstring(L"ae_e2e_") + title);
     app.volume->SetMasterVolume(kUserVolume, nullptr);
     std::optional<BusyCore> load;
@@ -288,7 +315,7 @@ void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int 
     o.disableCapture = !capture;
     std::atomic<int> catches{0};
     o.onCatch = [&](const CatchEvent&) { ++catches; };
-    engine.start(o, voice());
+    engine.start(o, as(mode));
     Sleep(1500);
     EXPECT(isUser(app.level()), "normal speech is left alone (volume %.3f)", app.level());
     std::mt19937 rng(7);
@@ -316,6 +343,52 @@ void latency(const wchar_t* title, bool taps, bool capture, double limitMs, int 
     EXPECT(leaks.back() <= limitMs, "worst leak is within %.0f ms", limitMs);
     EXPECT(isUser(app.level()), "volume is back where the user had it (%.3f)", app.level());
     EXPECT(catches == rounds, "each blast was reported once (%d)", catches.load());
+}
+
+// Another app makes sound, or seems to, while this one blasts below full scale.
+void company(const wchar_t* title, const wchar_t* role, bool taps, Sound otherSound = Speech) {
+    App app(std::wstring(L"ae_e2e_") + title);
+    App other(std::wstring(L"ae_e2e_other_") + title, role);
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    other.play(otherSound);
+    AudioEngine engine;
+    auto o = options(app, tempJournal(title));
+    o.onlyPids.push_back(other.process->pid);
+    o.disableTaps = !taps;
+    std::atomic<int> catches{0};
+    o.onCatch = [&](const CatchEvent&) { ++catches; };
+    engine.start(o, voice());
+    Sleep(3500);
+    int missed = 0, touched = 0;
+    double worst = 0, slowest = 0;
+    constexpr int kRounds = 8;
+    std::mt19937 rng(11);
+    for (int i = 0; i < kRounds; ++i) {
+        const Sound sound = i % 2 ? Blast : SofterBlast;
+        Recorder rec;
+        Sleep(30);
+        rec.read(false);
+        app.play(sound, LONG(rng() % 480));
+        const double t0 = nowMs();
+        bool low = false;
+        while (nowMs() - t0 < 180) {
+            Sleep(5);
+            rec.read();
+            if (!low && (low = isLow(app.level()))) slowest = std::max(slowest, nowMs() - t0);
+            touched += !near_(other.level(), 1);
+        }
+        missed += !isLow(app.level());
+        if (sound == Blast) worst = std::max(worst, rec.loudMs(0.65f));  // louder than both apps talking at once
+        app.play(Speech);
+        app.waitFor(isUser, 3000);
+        Sleep(350);
+    }
+    EXPECT(missed == 0, "every blast was lowered (%d missed)", missed);
+    // Includes the player's own buffer, about 30 ms.
+    EXPECT(slowest < 70, "no blast had to wait for a slower check (%.0f ms after asking for it)", slowest);
+    EXPECT(worst <= kWorstLeakMs, "worst leak %.1f ms is within %.0f ms", worst, kWorstLeakMs);
+    EXPECT(touched == 0, "the other app is never touched (%d times)", touched);
+    EXPECT(catches == kRounds, "each blast was reported once (%d)", catches.load());
 }
 
 void mute() {
@@ -394,10 +467,10 @@ void restart() {
     app.waitFor(isMuted, 800);
     app.close();
     Sleep(300);
-    engine.stop();  // onlyPid is fixed per engine, so follow the new process with a new one
+    engine.stop();  // onlyPids is fixed per engine, so follow the new process with a new one
     app.open();
     std::printf("  Windows gave the restarted app volume %.6f\n", app.level());
-    o.onlyPid = app.process->pid;
+    o.onlyPids = {app.process->pid};
     engine.start(o, voice());
     EXPECT(app.waitFor(isUser, 500), "an app that closed during a blast comes back at its old volume (%.3f)", app.level());
 }
@@ -406,7 +479,7 @@ int engineProcess(DWORD pid, const std::wstring& journal) {
     AudioEngine engine;
     EngineOptions o;
     o.journalPath = journal;
-    o.onlyPid = pid;
+    o.onlyPids = {pid};
     o.calibrationDb = kCalibrationDb;
     engine.start(o, voice());
     Sleep(INFINITE);
@@ -432,8 +505,23 @@ void crash() {
         restored += isUser(app.level());
         app.volume->SetMasterVolume(kUserVolume, nullptr);
     }
+    int faded = 0, back = 0;
+    for (float level : {0.05f, 0.15f, 0.3f, 0.5f}) {  // killed halfway through giving the volume back
+        Process engine(L"engine " + std::to_wstring(app.process->pid) + L" \"" + journal + L"\"");
+        Sleep(900);
+        app.play(Blast);
+        app.waitFor(isLow, 300);
+        app.play(Speech);
+        app.waitFor([&](float v) { return v > level; }, 3000);
+        engine.kill();
+        faded += !isUser(app.level());
+        recoverVolumes(journal);
+        back += isUser(app.level());
+        app.volume->SetMasterVolume(kUserVolume, nullptr);
+    }
     EXPECT(stuck == 6, "killing the engine leaves the app lowered (%d of 6)", stuck);
     EXPECT(restored == 6, "recovery gives the volume back whenever it was killed (%d of 6)", restored);
+    EXPECT(faded > 0 && back == 4, "also halfway through fading back in (%d of 4, %d caught in the act)", back, faded);
     {
         Process engine(L"engine " + std::to_wstring(app.process->pid) + L" \"" + journal + L"\"");
         Sleep(900);
@@ -446,9 +534,10 @@ void crash() {
         std::printf("  Windows gave the restarted app volume %.6f\n", app.level());
         recoverVolumes(journal);
         EXPECT(isUser(app.level()), "an app that was not running during recovery is fixed later (%.3f)", app.level());
-        app.volume->SetMasterVolume(0.02f, nullptr);
+        // Exactly 5 % of the old volume, so only the mark tells it from ours.
+        app.volume->SetMasterVolume(0.04f, nullptr);
         recoverVolumes(journal);
-        EXPECT(near_(app.level(), 0.02f), "a low volume the user picks later is not touched (%.3f)", app.level());
+        EXPECT(near_(app.level(), 0.04f), "a low volume the user picks later is not touched (%.3f)", app.level());
     }
 }
 
@@ -496,6 +585,20 @@ void program() {
         EXPECT(ms >= 0, "killed in Task Manager: the guard gives the volume back (%.0f ms)", ms);
         Sleep(300);
         EXPECT(isUser(app.level()), "and does not start the program again (%.3f)", app.level());
+    }
+    app.play(Speech);
+    {
+        Process main(start, exe);
+        Sleep(1200);
+        const auto guards = childrenOf(main.pid);
+        for (const DWORD guard : guards) TerminateProcess(Handle(OpenProcess(PROCESS_TERMINATE, FALSE, guard)).get(), 1);
+        Sleep(600);
+        const auto now = childrenOf(main.pid);
+        EXPECT(guards.size() == 1 && now.size() == 1 && now != guards, "a guard that is killed is replaced");
+        blast();
+        main.kill(1);
+        ms = timeToRestore();
+        EXPECT(ms >= 0, "and the new one does its job (%.0f ms)", ms);
     }
     app.play(Speech);
     {
@@ -570,15 +673,21 @@ int wmain(int argc, wchar_t** argv) {
     MUST(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const std::wstring first = argc > 1 ? argv[1] : L"";
     if (first == L"player") return player(argv[2]);
+    if (first == L"recorder" && argc > 2 && std::wstring(argv[2]).starts_with(L"ae_")) return recorder(argv[2]);
     if (first == L"engine") return engineProcess(DWORD(_wtoi(argv[2])), argv[3]);
     setvbuf(stdout, nullptr, _IONBF, 0);
     timeBeginPeriod(1);
 
     const std::pair<const wchar_t*, void (*)()> all[] = {
         {L"latency", [] { latency(L"latency", true, true, kWorstLeakMs, 12); }},
+        {L"game", [] { latency(L"game", true, true, 35, 6, false, Mode::Game); }},
+        {L"media", [] { latency(L"media", true, true, 35, 6, false, Mode::Media); }},
         {L"notaps", [] { latency(L"notaps", false, true, kWorstLeakMs, 5); }},
         {L"nocapture", [] { latency(L"nocapture", true, false, 75, 5); }},
         {L"busy", [] { latency(L"busy", true, true, kWorstLeakMs + 10, 6, true); }},
+        {L"recorder", [] { company(L"recorder", L"recorder ", true); }},
+        {L"talk", [] { company(L"talk", L"player ", true); }},
+        {L"hum", [] { company(L"hum", L"player ", false, Hum); }},
         {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"cost", cost}};
     for (auto& [name, run] : all) {
         if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](auto a) { return !wcscmp(a, name); })) continue;

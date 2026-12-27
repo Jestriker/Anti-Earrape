@@ -22,6 +22,8 @@ namespace {
 constexpr float kSameVolume = 0.0015f;
 constexpr double kPassMs = 10;
 constexpr double kPeriodicMs = 200, kViewingMs = 50;
+constexpr double kHeardDb = -45;  // a meter above this means the app is making sound
+constexpr int kEchoesNeeded = 6;
 constexpr double kRescanMs = 30000;
 constexpr double kTapLingerMs = 5000, kTapRetryMs = 60000;
 constexpr double kNever = 1e18;
@@ -91,6 +93,10 @@ struct App {
     int tapMisses = 0;
     double levelDb = kSilenceDb;
     double lastMeterFeed = -1e9;
+
+    int echoes = 0;         // checks in a row in which its meter only copied another app
+    double lastEchoCheck = -1e9;
+    bool recorder = false;  // listens to the output instead of playing something
 };
 
 struct Endpoint {
@@ -167,7 +173,7 @@ private:
         const HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
         _controlfp_s(nullptr, _DN_FLUSH, _MCW_DN);
 
-        store_ = std::make_unique<JournalStore>(options_.journalPath);
+        store_ = std::make_unique<JournalStore>(options_.journalPath, options_.onSaveFailing);
         const Journal old = store_->load();
         cleanStart_ = old.clean;
         for (const auto& e : old.entries)
@@ -220,7 +226,7 @@ private:
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
         DWORD n = 0;
         handles[n++] = inbox_->event();
-        bool running = false, polling = false, lowered = false;
+        bool running = false, polling = false, lowered = false, recording = false;
         for (auto& ep : endpoints_) {
             if (ep->running && n < MAXIMUM_WAIT_OBJECTS - 1) {
                 handles[n++] = ep->event.get();
@@ -229,7 +235,10 @@ private:
                 polling = true;
             }
         }
-        for (auto& [pid, app] : apps_) lowered |= app->detector.active();
+        for (auto& [pid, app] : apps_) {
+            lowered |= app->detector.active();
+            recording |= app->recorder && now_ - app->lastPlaying < 1000;
+        }
         DWORD timeout = DWORD(kRescanMs);
         if (polling) {  // no capture on this device: look at the meters on a timer
             if (!timer_)
@@ -240,8 +249,10 @@ private:
             timeout = 10;
         } else if (lowered) {
             timeout = DWORD(kPassMs);
-        } else if (running) {
+        } else if (running || lowered_) {  // lowered_: periodic() has yet to report that it is over
             timeout = DWORD(viewing_ ? kViewingMs : kPeriodicMs);
+        } else if (recording) {
+            timeout = 1000;  // in case it starts to play something itself
         }
         if (rebuildAt_ < kNever) timeout = std::min(timeout, DWORD(std::clamp(rebuildAt_ - nowMs(), 0.0, 1000.0)));
         WaitForMultipleObjects(n, handles, FALSE, timeout);
@@ -373,7 +384,7 @@ private:
         auto s = std::make_unique<Session>();
         const HRESULT pidResult = c2->GetProcessId(&s->pid);  // succeeds with a note for multi-process sessions
         if (FAILED(pidResult) || s->pid == 0 || s->pid == GetCurrentProcessId()) return;
-        if (options_.onlyPid && s->pid != options_.onlyPid) return;
+        if (const auto& only = options_.onlyPids; !only.empty() && std::ranges::find(only, s->pid) == only.end()) return;
         if (FAILED(c2->GetSessionInstanceIdentifier(&rawInstance))) return;
         s->instance = takeString(rawInstance);
         for (auto& [key, known] : sessions_)
@@ -413,17 +424,15 @@ private:
     // Windows remembers the volume we set, so an app that restarts can come
     // back turned down. Compare with the journal and with its other sessions.
     void restoreIfLeftLowered(Session& s) {
-        const auto tune = [&] { return float(settings_.duckPercent / 100); };
-        const float mute = float(Tuning{}.muteGain);
         std::optional<float> original;
         for (auto& e : pending_) {
             if (!sameSession(e.id, s.id)) continue;
             settled_.push_back(e.id);
-            if (shouldRestore(e, cleanStart_, s.applied, tune(), mute)) original = e.original;
+            if (shouldRestore(e, cleanStart_, s.applied)) original = e.original;
         }
         for (auto& [key, other] : sessions_) {
             if (original || !other->lowered() || !sameSession(other->id, s.id)) continue;
-            if (shouldRestore({other->id, other->userVolume, other->applied, true}, false, s.applied, tune(), mute))
+            if (shouldRestore({other->id, other->userVolume, other->applied, true}, false, s.applied))
                 original = other->userVolume;
         }
         if (original && SUCCEEDED(s.volume->SetMasterVolume(*original, &kOurChange))) s.userVolume = s.applied = *original;
@@ -526,7 +535,7 @@ private:
         }
     }
 
-    bool watched(const App& app) const { return settings_.enabled && app.mode != Mode::Off; }
+    bool watched(const App& app) const { return settings_.enabled && app.mode != Mode::Off && !app.recorder; }
 
     template <class F>
     void eachSession(const App& app, F f) {
@@ -549,7 +558,7 @@ private:
                 const float current = currentVolume(s.volume.Get(), s.applied);
                 if (differs(current, s.applied)) s.userVolume = s.applied = current;
             }
-            const float target = gain >= 1 ? s.userVolume : s.userVolume * gain;
+            const float target = gain >= 1 ? s.userVolume : markedVolume(s.userVolume * gain, s.userVolume);
             if (target == s.applied) return;
             if (SUCCEEDED(s.volume->SetMasterVolume(target, &kOurChange))) {
                 s.applied = target;
@@ -607,6 +616,7 @@ private:
             double mine = kSilenceDb, minePlayed = kSilenceDb, others = kSilenceDb;
             for (auto& [key, s] : sessions_) {
                 if (s->endpoint != &ep || !s->audible()) continue;
+                if (const auto it = apps_.find(s->pid); it != apps_.end() && it->second->recorder) continue;
                 const double played = s->peakDb + ampToDb(s->applied);
                 if (s->pid == pid) {
                     mine = std::max(mine, s->peakDb);
@@ -785,6 +795,48 @@ private:
         return peak;
     }
 
+    // Clip recorders and streaming programs listen to the whole output, and the
+    // mixer then shows them as if they played all of it. Turning them down would
+    // spoil the recording, and they would look like a second source of a blast.
+    // They give themselves away: they make no sound, but their meter always
+    // reads what another app is playing.
+    void spotRecorder(App& app, double peak) {
+        if (peak < kHeardDb || now_ - app.lastEchoCheck < kPeriodicMs - 5) return;
+        app.lastEchoCheck = now_;
+        const auto silent = [&](const App& a) { return a.tap && now_ - a.lastTapSound > 500; };
+        if (!app.recorder && !silent(app)) {
+            app.echoes = 0;
+            return;
+        }
+        const Session* mine = nullptr;
+        eachSession(app, [&](Session& s) { if (s.audible() && (!mine || s.peakDb > mine->peakDb)) mine = &s; });
+        double loudest = kSilenceDb, all = 0;
+        for (auto& [key, s] : sessions_) {
+            if (!mine || s->pid == app.pid || s->endpoint != mine->endpoint || !s->audible()) continue;
+            const auto other = apps_.find(s->pid);
+            if (other == apps_.end() || other->second->recorder || silent(*other->second)) continue;
+            readPeak(*s);
+            const double played = s->peakDb + ampToDb(s->applied);
+            loudest = std::max(loudest, played);
+            all += dbToAmp(played);
+        }
+        if (app.recorder) {
+            // Louder than all others together, and not just because its meter
+            // still holds what was there before they were turned down.
+            if (peak <= ampToDb(all) + 6) app.echoes = kEchoesNeeded;
+            else if ((app.echoes -= 2) <= 0) app.recorder = false, app.echoes = 0;
+        } else if (ampToDb(all) > loudest + 1) {
+            return;  // several apps at once: no telling what a copy would read
+        } else if (std::fabs(peak - loudest) > 0.5) {
+            app.echoes = 0;
+        } else if (++app.echoes >= kEchoesNeeded) {
+            app.recorder = true;
+            closeTap(app);
+            app.detector.release(now_);
+            applyGain(app);
+        }
+    }
+
     void feedMeterWhileLowered(App& app) {
         const bool meterOnly = std::any_of(sessions_.begin(), sessions_.end(), [&](auto& x) {
             return x.second->pid == app.pid && x.second->active && x.second->endpoint->wanted && !x.second->endpoint->running;
@@ -799,6 +851,7 @@ private:
     void periodic() {
         bool lowered = false;
         for (auto& [pid, app] : apps_) {
+            if (settings_.enabled && app->mode != Mode::Off && now_ - app->lastPlaying < 1000) spotRecorder(*app, appPeak(*app));
             lowered |= app->detector.active();
             if (!watched(*app) || now_ - app->lastPlaying > 1000) {
                 app->levelDb = kSilenceDb;
@@ -810,7 +863,7 @@ private:
                 // rely on one while it hears what the meter hears.
                 if (!app->tap) {
                     app->detector.setExactTrusted(false);
-                } else if (peak > -45) {
+                } else if (peak > kHeardDb) {
                     if (now_ - app->lastTapSound < 500) app->tapMisses = 0;
                     else ++app->tapMisses;
                     app->detector.setExactTrusted(app->tapMisses < 3 && app->lastTapSound > 0);
@@ -827,7 +880,7 @@ private:
         }
         std::vector<AppView> view;
         for (auto& [pid, app] : apps_)
-            view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->detector.state(),
+            if (!app->recorder) view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->detector.state(),
                             now_ - app->lastPlaying < 1000, app->levelDb, app->detector.threshold()});
         std::lock_guard lock(mutex_);
         view_ = std::move(view);
@@ -838,7 +891,7 @@ private:
         if (!journalDirty_ && !leaving) return;
         journalDirty_ = false;
         Journal j = withPending(pending_);
-        for (auto& e : j.entries) e.lowered = true;
+        for (auto& e : j.entries) e.lowered = true;  // not looked at yet, whatever happens in between
         bool allBack = true;
         for (auto& [key, s] : sessions_) {
             allBack &= !s->lowered();

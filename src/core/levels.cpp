@@ -19,6 +19,7 @@ double ampToDb(double amplitude) {
     return amplitude > 1e-10 ? 20 * std::log10(amplitude) : kSilenceDb;
 }
 double dbToAmp(double db) { return std::pow(10.0, db / 20); }
+double dbToPower(double db) { return std::pow(10.0, db / 10); }
 
 // ITU-R BS.1770 K-weighting for any sample rate.
 void LevelMeter::configure(double sampleRate, int channels) {
@@ -48,6 +49,7 @@ BlockLevel LevelMeter::process(const float* in, size_t frames) {
     // Split into slices so that the last 2.5, 5 and 10 ms can be told apart.
     const size_t slices = std::clamp<size_t>((frames + sliceFrames_ - 1) / sliceFrames_, 1, kMaxSlices);
     double weighted[kMaxSlices] = {}, raw[kMaxSlices] = {};
+    double heard[kMaxChannels] = {};
     size_t count[kMaxSlices] = {};
     const int used = std::min(channels_, kMaxChannels);
 
@@ -62,6 +64,7 @@ BlockLevel LevelMeter::process(const float* in, size_t frames) {
                 if (!(std::fabs(x) < 1e6)) x = 0;  // also catches NaN
                 out.peak = std::max(out.peak, float(std::fabs(x)));
                 raw[s] += x * x;
+                heard[c] += x * x;
                 State& z = state_[c];
                 const double y = shelf_.b0 * x + z.s1;
                 z.s1 = shelf_.b1 * x - shelf_.a1 * y + z.s2;
@@ -74,7 +77,11 @@ BlockLevel LevelMeter::process(const float* in, size_t frames) {
         }
     }
 
-    const double perChannel = channels_ >= 2 ? 2 : 1;  // a stereo pair at full scale is 1.0
+    // A stereo pair at full scale is 1.0, and so is a full set of speakers:
+    // only channels that carry sound share the total.
+    const double loudest = *std::max_element(heard, heard + used);
+    const auto playing = std::count_if(heard, heard + used, [&](double h) { return h > loudest * 0.01; });
+    const double perChannel = channels_ >= 2 ? std::max<double>(2, double(playing)) : 1;
     double w = 0, r = 0;
     size_t n = 0;
     for (size_t back = 1; back <= slices; ++back) {

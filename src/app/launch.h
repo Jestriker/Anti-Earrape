@@ -45,12 +45,13 @@ private:
     bool held_ = false;
 };
 
-// Starts a program without giving it anything but the one handle.
-bool startSelf(const std::wstring& arguments, HANDLE inherit = nullptr);
+// Starts this program again without giving it anything but the one handle.
+// Returns the new process, or nothing.
+Handle startSelf(const std::wstring& arguments, HANDLE inherit = nullptr);
 
 // The guard: a second, sleeping copy of this program. If the app is killed or
 // crashes while something is turned down, it gives the volumes back at once.
-void startGuard(const Launch& launch);
+Handle startGuard(const Launch& launch);
 int runGuard(const Launch& launch);
 
 }  // namespace ae

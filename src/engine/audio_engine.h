@@ -36,10 +36,11 @@ struct EngineOptions {
     std::wstring journalPath;
     std::function<void(const CatchEvent&)> onCatch;  // called on the engine thread
     std::function<void(bool lowered)> onLowered;     // any app currently turned down
+    std::function<void(bool failing)> onSaveFailing; // the journal cannot be written; on its own thread
 
-    // For tests: manage one process only, and treat its inaudible signal as if
-    // it were this much louder.
-    unsigned long onlyPid = 0;
+    // For tests: manage only these processes, and treat their inaudible signal
+    // as if it were this much louder.
+    std::vector<unsigned long> onlyPids;
     double calibrationDb = 0;
     bool disableTaps = false;
     bool disableCapture = false;

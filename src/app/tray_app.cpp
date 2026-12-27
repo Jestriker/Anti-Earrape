@@ -16,8 +16,9 @@
 namespace ae {
 
 namespace {
-constexpr UINT kTrayMessage = WM_APP + 1, kCaughtMessage = WM_APP + 2, kLoweredMessage = WM_APP + 3;
-constexpr UINT_PTR kIconTimer = 1, kPauseTimer = 2, kRetryTimer = 3;
+constexpr UINT kTrayMessage = WM_APP + 1, kCaughtMessage = WM_APP + 2, kLoweredMessage = WM_APP + 3,
+               kSaveMessage = WM_APP + 4;
+constexpr UINT_PTR kIconTimer = 1, kPauseTimer = 2, kRetryTimer = 3, kGuardTimer = 4;
 constexpr wchar_t kWebsite[] = L"https://github.com/Jestriker/Anti-Earrape";
 
 enum : UINT {
@@ -61,9 +62,10 @@ TrayApp::TrayApp(const Launch& launch) : launch_(launch) {
     ChangeWindowMessageFilterEx(window_, taskbarCreated, MSGFLT_ALLOW, nullptr);
 
     // Sound first, looks later.
+    keepGuard();
     EngineOptions options;
     options.journalPath = launch_.journalPath();
-    options.onlyPid = launch_.only;
+    if (launch_.only) options.onlyPids = {launch_.only};
     options.calibrationDb = launch_.calibrationDb;
     options.onCatch = [this](const CatchEvent& e) {
         {
@@ -73,6 +75,7 @@ TrayApp::TrayApp(const Launch& launch) : launch_(launch) {
         PostMessageW(window_, kCaughtMessage, 0, 0);
     };
     options.onLowered = [this](bool lowered) { PostMessageW(window_, kLoweredMessage, lowered, 0); };
+    options.onSaveFailing = [this](bool failing) { PostMessageW(window_, kSaveMessage, failing, 0); };
     engine_.start(std::move(options), settings_);
 
     if (!file) {  // first start
@@ -113,13 +116,33 @@ TrayApp::~TrayApp() {
 }
 
 int TrayApp::run() {
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-        if (m.message == kTrayMessage || m.message == WM_TIMER) engine_.setViewing(panel_->isOpen());
+    for (;;) {
+        const HANDLE guard = guard_.get();
+        const DWORD count = guard ? 1 : 0;
+        if (MsgWaitForMultipleObjectsEx(count, &guard, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_OBJECT_0 && count) {
+            keepGuard();
+            continue;
+        }
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) return 0;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+            if (panel_->isOpen() != viewing_) engine_.setViewing(viewing_ = !viewing_);
+        }
     }
-    return 0;
+}
+
+// Starts the guard, again if something ended it.
+void TrayApp::keepGuard() {
+    const ULONGLONG now = GetTickCount64();
+    guard_.reset();
+    KillTimer(window_, kGuardTimer);
+    if (!guardAt_ || now - guardAt_ > 1000) {
+        guardAt_ = now;
+        guard_ = startGuard(launch_);
+    }
+    if (!guard_) SetTimer(window_, kGuardTimer, 5000, nullptr);  // something keeps ending it: do not insist
 }
 
 LRESULT CALLBACK TrayApp::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
@@ -133,8 +156,8 @@ LRESULT CALLBACK TrayApp::proc(HWND window, UINT message, WPARAM w, LPARAM l) {
 }
 
 LRESULT TrayApp::handle(UINT message, WPARAM w, LPARAM l) {
-    if (message == taskbarCreated) {  // Explorer was restarted
-        addIcon();
+    if (message == taskbarCreated) {  // Explorer was (re)started
+        if (addIcon()) KillTimer(window_, kRetryTimer);
         return 0;
     }
     if (message == showMessage()) {
@@ -157,7 +180,12 @@ LRESULT TrayApp::handle(UINT message, WPARAM w, LPARAM l) {
             if (lowered_) showActiveUntil_ = GetTickCount64() + 2000;  // long enough to notice
             updateIcon();
             return 0;
+        case kSaveMessage:
+            saveFailing_ = w != 0;
+            updateIcon();
+            return 0;
         case WM_TIMER:
+            if (w == kGuardTimer) keepGuard();
             if (w == kRetryTimer && addIcon()) KillTimer(window_, kRetryTimer);
             if (w == kIconTimer) updateIcon();
             if (w == kPauseTimer && !paused()) applySettings(false);
@@ -197,6 +225,7 @@ void TrayApp::updateIcon() {
     std::wstring tip = L"Anti-Earrape";
     if (!settings_.enabled) tip += L"\nProtection is off";
     else if (paused()) tip += L"\nPaused";
+    if (saveFailing_) tip += L"\nCannot save volumes to disk";
     if (!lastName_.empty()) tip += std::format(L"\nLast caught {} at {}", lastName_, lastTime_);
     NOTIFYICONDATAW icon{sizeof icon};
     icon.hWnd = window_;
@@ -218,7 +247,7 @@ void TrayApp::openPanel() {
         anchor = {work.right - 1, work.bottom - 1, work.right, work.bottom};
     }
     startup_ = startsWithWindows();
-    engine_.setViewing(true);
+    engine_.setViewing(viewing_ = true);
     panel_->open(anchor);
 }
 
@@ -245,6 +274,8 @@ void TrayApp::showMenu(POINT at) {
     AppendMenuW(sensitivity, MF_STRING, kStrict, L"Strict");
     CheckMenuRadioItem(sensitivity, kRelaxed, kStrict, kRelaxed + UINT(settings_.sensitivity), MF_BYCOMMAND);
 
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, statusText(model().status).c_str());
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kOpen, L"Open");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, check(protecting()), kProtection, L"Protection");
@@ -363,7 +394,8 @@ PanelModel TrayApp::model() {
             m.status.silenced = row.state == State::Muted;
         }
     }
-    if (!lastName_.empty()) m.lastCatch = std::format(L"Last caught {}, {}", lastName_, agoText(double(GetTickCount64() - lastAt_)));
+    if (saveFailing_) m.lastCatch = L"Cannot save volumes to disk";
+    else if (!lastName_.empty()) m.lastCatch = std::format(L"Last caught {}, {}", lastName_, agoText(double(GetTickCount64() - lastAt_)));
     return m;
 }
 

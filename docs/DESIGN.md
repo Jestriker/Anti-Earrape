@@ -31,7 +31,8 @@ Microsoft does not document most of these. They were measured on Windows 11 (bui
 | Endpoint loopback event | Fires on every engine pass (10 ms) with that pass's samples |
 | Session volume change | Applies in about 0.1 ms to the next pass, with no fade |
 | Audio that gets through when reacting on the same pass | median 4.7 ms, worst 9.8 ms, plus the time needed to recognise a blast (2.5 ms) |
-| The finished engine, 12 blasts at random moments | median 8.5 ms, worst 12.1 ms |
+| The finished engine, voice profile, 12 blasts at random moments | median 9.3 ms, worst 12.1 ms |
+| The same for the game and media profiles, 6 blasts each | median 21 ms, worst 30 ms |
 | Reacting by polling every 2 or 5 ms instead | Same leak, more wake-ups |
 | Forcing a 7 ms engine period | No better, so there is no "turbo mode" |
 | Volume 0.00001 (-100 dB) | Silent, and the app's samples can still be analysed |
@@ -42,13 +43,19 @@ One engine thread sleeps until Windows finishes an audio pass on an output devic
 
 1. **Fast path.** Measure the loudness of the pass (K-weighted, over the last 10, 5 and 2.5 ms). If the output suddenly gained enough energy, read the per-app peak meters to see which app did it. Lower that app before the next pass.
 2. **Exact path.** Each playing app also has a process loopback tap that gives its own samples about 40 ms later. This learns how loud the app normally is, confirms or cancels a fast-path decision, catches blasts hidden by other audio, and tells when the blast is over.
-3. **Fallback.** If a tap is unavailable or silent (old Windows, some call streams), the peak meter alone decides, with periodic trial releases so that nothing can get stuck.
+3. **Fallback.** If a tap is unavailable or silent (old Windows, some call streams), the peak meter decides together with the output's own level. It lets go for a test every few seconds, and if the sound turns out to be bearable it is accepted.
+
+A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so its meter jumps whenever theirs does. An app whose tap stays silent while its meter copies another app's is treated as a recorder and left alone.
 
 ### When is it a blast?
 
 `threshold = clamp(normal loudness + jump, floor, ceiling)`
 
-"Normal loudness" follows roughly the 90th percentile of the app's recent levels. Evidence adds up per 10 ms block and stronger blasts add more, so a full-scale blast on voice chat triggers on its first block while a gunshot in a game does not trigger at all. Apps are treated as voice, game or media, chosen from the program name and adjustable per app.
+"Normal loudness" follows roughly the 90th percentile of the app's recent levels. Evidence adds up per 10 ms block and grows with the square of how far the block is above the threshold, so a full-scale blast on voice chat triggers on its first block while a gunshot in a game does not trigger at all. Evidence fades over about 100 ms instead of being reset, so stuttering bursts are caught too.
+
+In test signals, normal sound stays above -3 dB (K-weighted) for at most 40 ms at a time, even brickwalled music. Blasts stay there for as long as they last. That gap is what the tuning in `src/core/policy.cpp` relies on.
+
+Apps are treated as voice, game or media, chosen from the program name and adjustable per app.
 
 ### States
 
@@ -59,7 +66,9 @@ One engine thread sleeps until Windows finishes an audio pass on an output devic
 | Muted | -100 dB | the blast ends |
 | Releasing | fades back over 120 ms | done, or a new blast starts |
 
-Repeated blasts lengthen the wait before release (150 ms up to 1.5 s), so spamming does not make the volume flutter. A level that is loud but not extreme slowly becomes the new normal, so an app that simply got louder is never kept down.
+Repeated blasts lengthen the wait before release (150 ms up to 1.5 s), so spamming does not make the volume flutter. A level that is loud but below the ceiling slowly becomes the new normal, so an app that simply got louder is not kept down. Nothing above the ceiling is ever learned.
+
+While an app is down, only sound that is loud *on average* counts as the blast going on. Music and shouting are loud at the hits and quiet in between. If a catch turns out to be like that, the app is released, and for the next 30 seconds it has to be loud for one more pass before it is caught again.
 
 If the user moves an app's slider while it is turned down, the user wins: that becomes the volume and the app is left alone.
 
@@ -67,8 +76,10 @@ If the user moves an app's slider while it is turned down, the user wins: that b
 
 - Every playing app's volume is written to a small journal file **before** any blast, so saving it never delays a reaction. State changes are flushed right after.
 - Normal exit, shutdown and log-off restore everything first.
-- A second, sleeping copy of the program (the guard) waits for the main one to die. If it crashed or was killed, the guard restores the volumes, and restarts the app after a crash.
+- A second, sleeping copy of the program (the guard) waits for the main one to die. If it crashed or was killed, the guard restores the volumes, and restarts the app after a crash. The app watches the guard in turn and replaces it if it is ended.
 - After a power cut, the next start reads the journal and restores each app as soon as it shows up in the mixer. A volume the user has changed since is left alone.
+- Every lowered volume carries a fingerprint: it is rounded to x.xx37 %, which no slider produces. The journal can lag behind by a step or two when the program dies in the middle of a fade, but the fingerprint still tells the program's own volumes from the user's.
+- If the journal cannot be written, protection carries on, the write is repeated every second and the tray and panel show a warning.
 
 ## Approaches considered
 

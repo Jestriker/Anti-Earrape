@@ -15,7 +15,13 @@ constexpr double kLagMinMs = 5, kLagMaxMs = 80;
 constexpr double kVerifyMs = 95;          // fast decisions must be confirmed by then
 constexpr double kGateDb = -55;           // quieter than this says nothing about "normal"
 constexpr double kLearnUp = 6, kLearnDown = 0.67;  // dB/s, settles near the 90th percentile
-constexpr double kAdaptUp = 8;            // dB/s while turned down
+constexpr double kAdaptUp = 8;            // dB/s while turned down,
+constexpr double kAdaptSlower = 4;        // less within this many dB of the ceiling
+constexpr double kForgetMs = 100;         // evidence fades this fast between loud passes
+constexpr double kFalseAlarmMemoryMs = 60000;
+constexpr double kEnergyMs = 150;         // averaging time that tells a blast from drum hits
+constexpr double kPatienceMs = 30000;
+constexpr int kMaxPatience = 4;
 constexpr double kReleaseBelow = 4;       // dB below the trigger level
 constexpr double kStrikeWindowMs = 10000;
 constexpr double kMeterCrestDb = 10;      // held speech peak minus its loudness
@@ -39,10 +45,19 @@ double Detector::threshold() const {
 }
 
 double Detector::releaseThreshold() const {
-    return std::max(triggerThreshold_ - kReleaseBelow, baseline_ + t_.jumpDb - kReleaseBelow);
+    // What the app got used to counts as normal, but nothing above the ceiling does.
+    return std::max(triggerThreshold_ - kReleaseBelow, std::min(baseline_ + t_.jumpDb - kReleaseBelow, t_.ceilDb));
 }
 
-double Detector::evidence(double levelDb) const { return 1 + (levelDb - threshold()) / 3; }
+// Normal sound tops the threshold briefly and by a little, a blast by a lot.
+double Detector::evidence(double levelDb) const {
+    const double over = (levelDb - threshold()) / t_.steepDb;
+    return std::min(1 + over * over, t_.mostPerPass);
+}
+
+// Sound that has proven to be loud only in short hits has to be loud for longer:
+// one more pass (10 ms) each time.
+double Detector::needed() const { return t_.sustain + patience_ * t_.mostPerPass; }
 
 bool Detector::listening(double now) const {
     return (state_ == State::Idle || state_ == State::Releasing) && now >= ignoreUntil_;
@@ -79,10 +94,10 @@ Detector::GainRange Detector::gainRange(double now) const {
 void Detector::feedFast(double now, double levelDb) {
     if (!listening(now) || now < fastBlockedUntil_) return;
     if (levelDb < threshold()) return;
-    if (now - fastAt_ > 35) fastScore_ = 0;
+    fastScore_ *= std::exp(-std::max(0.0, now - fastAt_ - 15) / kForgetMs);
     fastAt_ = now;
     fastScore_ += evidence(levelDb);
-    if (fastScore_ >= t_.sustain) trigger(now, Source::Fast, levelDb);
+    if (fastScore_ >= needed()) trigger(now, Source::Fast, levelDb);
 }
 
 void Detector::feedExact(double now, double blockDb, double meanDb) {
@@ -94,9 +109,9 @@ void Detector::feedExact(double now, double blockDb, double meanDb) {
     if (listening(now)) {
         if (surely >= threshold()) {
             exactScore_ += evidence(surely);
-            if (exactScore_ >= t_.sustain) trigger(now, Source::Exact, surely);
+            if (exactScore_ >= needed()) trigger(now, Source::Exact, surely);
         } else {
-            exactScore_ = std::max(0.0, exactScore_ - 2);
+            exactScore_ *= std::exp(-10 / kForgetMs);
             const double mean = meanDb - highDb;
             if (state_ == State::Idle && lowDb == highDb && mean > kGateDb) learn(mean, 10, kLearnUp, kLearnDown);
         }
@@ -105,7 +120,11 @@ void Detector::feedExact(double now, double blockDb, double meanDb) {
     if (state_ == State::Idle) return;  // looking away after a user change
 
     if (!confirmed_ && surely >= triggerThreshold_ - 2) confirm(now);
-    if (surely >= releaseThreshold()) {
+    // A blast is loud nearly all the time, music and speech only at the hits.
+    energy_ += (dbToPower(meanDb - highDb) - energy_) * (1 - std::exp(-10 / kEnergyMs));
+    const bool steady = powerToDb(energy_) >= releaseThreshold();
+    if (surely >= releaseThreshold() && !steady) choppy_ = true;
+    if (surely >= releaseThreshold() && steady) {
         lastLoud_ = lastNotQuiet_ = now;
         current_.levelDb = std::max(current_.levelDb, surely);
         // Even turned down it is louder than the app normally is: go straight to silent.
@@ -114,12 +133,12 @@ void Detector::feedExact(double now, double blockDb, double meanDb) {
             current_.muted = true;
             setGain(now, t_.muteGain);
         }
-    } else if (maybe >= releaseThreshold()) {
+    } else if (maybe >= releaseThreshold() && steady) {
         lastNotQuiet_ = now;  // cannot tell yet: the block may predate the last change
     }
     // Loud but not extreme: slowly accept it as the app's new normal.
     if (lowDb == highDb && surely < t_.ceilDb && surely > kGateDb && surely > baseline_)
-        learn(surely, 10, kAdaptUp, 0);
+        learn(surely, 10, kAdaptUp * std::min(1.0, (t_.ceilDb - surely) / kAdaptSlower), 0);
 }
 
 void Detector::feedMeter(double now, double peakDb) {
@@ -131,7 +150,7 @@ void Detector::feedMeter(double now, double peakDb) {
         const double level = peakDb - kReleaseBelow;
         if (meterOnly_ && level >= threshold()) {
             exactScore_ += evidence(level);
-            if (exactScore_ >= t_.sustain) trigger(now, Source::Meter, level);
+            if (exactScore_ >= needed()) trigger(now, Source::Meter, level);
             return;
         }
         exactScore_ = 0;
@@ -149,8 +168,17 @@ void Detector::feedMeter(double now, double peakDb) {
 
 // ---------------------------------------------------------------- state machine
 
+// Without the app's own samples nothing is learned while it is turned down. So
+// if it is still loud when it is let go for a test, but bearable, that is it.
+bool Detector::acceptAfterTrial(double now, double levelDb) {
+    if (exactTrusted_ || now - trialAt_ >= kYieldMs || levelDb >= t_.ceilDb) return false;
+    learn(levelDb - t_.jumpDb + kReleaseBelow, 1000, 1000, 0);
+    return true;
+}
+
 void Detector::trigger(double now, Source source, double levelDb) {
     fastScore_ = exactScore_ = 0;
+    if (acceptAfterTrial(now, levelDb)) return;
     if (!catching_) {
         current_ = {now, 0, false, kSilenceDb};
         catching_ = true;
@@ -158,6 +186,8 @@ void Detector::trigger(double now, Source source, double levelDb) {
     if (state_ == State::Idle) heldSince_ = now;
     current_.levelDb = std::max(current_.levelDb, levelDb);
     triggerThreshold_ = threshold();
+    energy_ = dbToPower(levelDb);
+    choppy_ = false;
     state_ = State::Ducked;
     duckedAt_ = lastLoud_ = lastNotQuiet_ = now;
     meterPeak_ = kSilenceDb;
@@ -175,8 +205,11 @@ void Detector::confirm(double now) {
 }
 
 void Detector::update(double now) {
+    if (patience_ > 0 && now - choppyAt_ > kPatienceMs) patience_ = 0;
     if (state_ == State::Ducked || state_ == State::Muted) {
         if (!confirmed_ && exactTrusted_ && now - duckedAt_ >= kVerifyMs) {
+            if (now - falseAlarmAt_ > kFalseAlarmMemoryMs) falseAlarms_ = 0;
+            falseAlarmAt_ = now;
             fastBlockedUntil_ = now + 2000 * std::pow(2.0, std::min(falseAlarms_++, 4));
             beginRelease(now, kFalseRampMs);
         } else if (now - lastNotQuiet_ >= std::min(t_.holdMs * std::pow(2.0, std::min(strikes_, 8)), t_.maxHoldMs)) {
@@ -200,6 +233,11 @@ void Detector::update(double now) {
 
 void Detector::beginRelease(double now, double rampMs) {
     if (confirmed_) lastCatchEnd_ = now;
+    if (choppy_) {
+        patience_ = std::min(patience_ + 1, kMaxPatience);
+        choppyAt_ = now;
+        strikes_ = 0;
+    }
     current_.durationMs = now - current_.startMs;
     state_ = State::Releasing;
     rampStart_ = now;

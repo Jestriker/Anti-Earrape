@@ -11,6 +11,7 @@
 namespace ae {
 namespace {
 constexpr std::string_view kMagic = "anti-earrape-volumes 1\n";
+constexpr double kMarkSteps = 10000, kMark = 0.37;  // steps of 0.01 %, and what is added to them
 
 uint64_t fnv1a(std::string_view s) {
     uint64_t h = 14695981039346656037ull;
@@ -58,7 +59,6 @@ std::string_view cut(std::string_view& s, char at) {
     s.remove_prefix(p == s.npos ? s.size() : p + 1);
     return head;
 }
-bool close(float a, float b) { return std::fabs(a - b) <= 0.0015f; }
 
 // Yields the identifier with "HarddiskVolume<digits>" shortened to "HarddiskVolume".
 std::string withoutVolumeNumber(std::string_view s) {
@@ -117,13 +117,19 @@ bool sameSession(std::string_view a, std::string_view b) {
     return a == b || withoutVolumeNumber(a) == withoutVolumeNumber(b);
 }
 
-bool shouldRestore(const JournalEntry& e, bool cleanShutdown, float current, float duckGain, float muteGain) {
-    if (current >= e.original || close(current, e.original)) return false;
-    const float ducked = e.original * duckGain, muted = e.original * muteGain;
-    const bool isMuted = current > 0 && current <= muted * 1.5f;
-    const bool ours = isMuted || (close(current, ducked) && current > muted * 1.5f && current > 0);
-    if (e.lowered) return ours || (current > 0 && close(current, e.applied));
-    return !cleanShutdown && ours;
+float markedVolume(float volume, float userVolume) {
+    if (volume >= userVolume) return userVolume;
+    const double steps = double(volume) * kMarkSteps;
+    return steps < kMark ? volume : float((std::floor(steps - kMark + 1e-3) + kMark) / kMarkSteps);
+}
+
+bool looksOurs(float volume) {
+    const double steps = double(volume) * kMarkSteps;
+    return volume > 0 && (steps < 0.5 || std::fabs(steps - std::floor(steps) - kMark) < 0.02);
+}
+
+bool shouldRestore(const JournalEntry& e, bool cleanShutdown, float current) {
+    return (e.lowered || !cleanShutdown) && current < e.original && looksOurs(current);
 }
 
 }  // namespace ae

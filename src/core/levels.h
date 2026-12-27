@@ -13,6 +13,7 @@ inline constexpr double kSilenceDb = -200.0;
 double powerToDb(double power);
 double ampToDb(double amplitude);
 double dbToAmp(double db);
+double dbToPower(double db);
 
 // Loudness of one block of audio. Powers are normalised so that a full-scale
 // square wave in every channel of a stereo stream is 1.0 (0 dB).

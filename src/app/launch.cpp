@@ -63,7 +63,7 @@ void Instance::release() {
     if (std::exchange(held_, false)) ReleaseMutex(mutex_.get());
 }
 
-bool startSelf(const std::wstring& arguments, HANDLE inherit) {
+Handle startSelf(const std::wstring& arguments, HANDLE inherit) {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
     std::wstring command = L"\"" + path + L"\"" + arguments;
@@ -74,25 +74,24 @@ bool startSelf(const std::wstring& arguments, HANDLE inherit) {
     InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
     std::vector<BYTE> storage(bytes);
     si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes)) return false;
+    if (!InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &bytes)) return {};
     if (inherit) UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &inherit, sizeof inherit, nullptr, nullptr);
     PROCESS_INFORMATION pi{};
     const BOOL ok = CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, inherit != nullptr, EXTENDED_STARTUPINFO_PRESENT,
                                    nullptr, nullptr, &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(si.lpAttributeList);
-    if (!ok) return false;
+    if (!ok) return {};
     CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return true;
+    return Handle(pi.hProcess);
 }
 
-void startGuard(const Launch& launch) {
+Handle startGuard(const Launch& launch) {
     HANDLE self = nullptr;
     if (!DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self,
                          SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, TRUE, 0))
-        return;
-    startSelf(std::format(L" --guard {} --restarts {}{}", reinterpret_cast<uintptr_t>(self), launch.restarts, launch.testArguments()), self);
-    CloseHandle(self);
+        return {};
+    const Handle own(self);
+    return startSelf(std::format(L" --guard {} --restarts {}{}", reinterpret_cast<uintptr_t>(self), launch.restarts, launch.testArguments()), self);
 }
 
 int runGuard(const Launch& launch) {

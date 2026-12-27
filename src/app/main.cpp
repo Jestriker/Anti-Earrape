@@ -39,7 +39,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         if (tries == 20) return 1;  // someone holds the lock but shows no window
     }
-    startGuard(launch);
 
     // Keep Windows from treating a tray app as unimportant background work.
     PROCESS_POWER_THROTTLING_STATE throttling{PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};

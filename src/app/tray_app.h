@@ -29,6 +29,7 @@ private:
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
 
+    void keepGuard();
     bool addIcon();
     void updateIcon();
     void openPanel();
@@ -48,6 +49,8 @@ private:
     std::vector<AppView> rows() const;
 
     Launch launch_;
+    Handle guard_;  // the guard process, watched in run()
+    ULONGLONG guardAt_ = 0;
     HWND window_ = nullptr;
     EngineSettings settings_;
     AudioEngine engine_;
@@ -58,6 +61,8 @@ private:
     ULONGLONG showActiveUntil_ = 0;
     bool lowered_ = false;
     bool startup_ = false;
+    bool viewing_ = false;
+    bool saveFailing_ = false;
 
     std::mutex mutex_;                // guards arrived_, filled by the engine thread
     std::vector<CatchEvent> arrived_;

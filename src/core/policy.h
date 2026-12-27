@@ -12,11 +12,13 @@ enum class Sensitivity { Relaxed, Balanced, Strict };
 
 // How the detector behaves for one app. Levels are K-weighted dBFS.
 struct Tuning {
-    double jumpDb = 12;             // how far above its normal loudness counts as a blast
+    double jumpDb = 11;             // how far above its normal loudness counts as a blast
     double floorDb = -16;           // never react below this
-    double ceilDb = -9;             // always react above this
-    double sustain = 2;             // evidence needed, about one point per 10 ms
-    double initialBaselineDb = -24; // assumed normal loudness of an app not heard yet
+    double ceilDb = -5;             // always react above this, whatever is normal for the app
+    double sustain = 3;             // evidence needed: a pass at the threshold gives 1 point,
+    double steepDb = 2;             // one this much louder 2, twice as much 5, and so on
+    double mostPerPass = 3;         // but never more than this
+    double initialBaselineDb = -20; // assumed normal loudness of an app not heard yet
     double duckGain = 0.05;
     double muteGain = 0.00001;      // -100 dB: silent, but the app can still be analysed
     double muteAfterMs = 250;

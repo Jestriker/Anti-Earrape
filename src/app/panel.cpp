@@ -71,7 +71,7 @@ struct Panel::Theme {
         }
         if (appsUseLightTheme())
             return {rgb(0xF2F6F8), rgb(0xFFFFFF), rgb(0xCBD8DF), rgb(0x0D2230), rgb(0x496372),
-                    rgb(0x00629E), rgb(0xFFFFFF), rgb(0xC24E00), rgb(0xD5E0E6)};
+                    rgb(0x00629E), rgb(0xFFFFFF), rgb(0xB54800), rgb(0xD5E0E6)};
         return {rgb(0x13222C), rgb(0x1D313D), rgb(0x34505F), rgb(0xEDF4F7), rgb(0xA3B9C5),
                 rgb(0x4BA6DC), rgb(0x0B1820), rgb(0xFF9345), rgb(0x2C4452)};
     }

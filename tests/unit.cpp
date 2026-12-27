@@ -1,13 +1,17 @@
 #include <algorithm>
 #include <cstring>
 
+#include <atomic>
+#include <filesystem>
 #include "app/logic.h"
 #include "check.h"
 #include "core/detector.h"
 #include "core/journal.h"
 #include "core/levels.h"
 #include "core/policy.h"
+#include "engine/journal_store.h"
 #include "engine/settings.h"
+#include "engine/win.h"
 #include "signals.h"
 
 using namespace ae;
@@ -55,6 +59,18 @@ TEST("levels: mono, stereo and 7.1 give the same loudness for the same front sig
     const double mono = powerToDb(lastBlock(s, 1).mean);
     CHECK_NEAR(powerToDb(lastBlock(s, 2).mean), mono, 0.01);
     CHECK_NEAR(powerToDb(lastBlock(s, 8).mean), mono, 0.01);
+}
+TEST("levels: sound on every speaker of a 5.1 or 7.1 device is never louder than its peak") {
+    for (int channels : {2, 6, 8}) {
+        LevelMeter m;
+        m.configure(sig::kRate, channels);
+        const Signal s = sig::square(500, 0.5, 500);
+        std::vector<float> all(s.size() * channels);
+        for (size_t i = 0; i < all.size(); ++i) all[i] = s[i / channels];
+        BlockLevel l;
+        for (size_t at = 0; at + 480 <= s.size(); at += 480) l = m.process(&all[at * channels], 480);
+        CHECK_NEAR(powerToDb(l.raw), -6.02, 0.1);
+    }
 }
 TEST("levels: a blast that starts 7 ms into a block is still seen as loud") {
     const auto l = lastBlock(sig::silence(500 + 7) + sig::square(1000, 1, 3), 2);
@@ -117,6 +133,11 @@ TEST("policy: names survive a round trip and bad names fall back") {
     CHECK(parseSensitivity("") == Sensitivity::Balanced);
 }
 
+Signal scaled(Signal s, double gain) {
+    for (float& x : s) x = float(x * gain);
+    return s;
+}
+
 // ---------------------------------------------------------------- detector simulation
 // Models what the engine sees: 10 ms passes, the app's gain applied from the
 // next pass on, the peak meter's 129 ms hold, and app samples 40 ms late.
@@ -130,6 +151,7 @@ struct Sim {
     bool exact = true, mix = true;
     double heardMs = 0;      // time the app came out loud (above -14 dB)
     double heardEnergy = 0;
+    double lowMs = 0;        // time it was not at full volume
     int ducks = 0, mutes = 0;
     State last = State::Idle;
     std::vector<std::pair<double, State>> changes;
@@ -157,6 +179,7 @@ struct Sim {
             const auto level = appMeter.process(a, n);
             if (powerToDb(level.mean) > -14) heardMs += 10;
             heardEnergy += level.mean;
+            if (g < 1) lowMs += 10;
             if (mix) {
                 const auto rise = watch.push(mixMeter.process(m, n));
                 const double db = powerToDb(rise.weighted) - ampToDb(g);
@@ -388,11 +411,129 @@ TEST("detector: a finished catch is reported once with its length") {
 }
 TEST("detector: strict reacts to a level that relaxed lets through") {
     Sim strict(Profile::Voice, Sensitivity::Strict), relaxed(Profile::Voice, Sensitivity::Relaxed);
-    const Signal s = sig::speech(3000, 0.4) + sig::sine(900, 0.4, 400);
+    const Signal s = sig::speech(3000, 0.4) + sig::sine(900, 0.55, 400);
     strict.play(s);
     relaxed.play(s);
     CHECK(strict.ducks == 1);
     CHECK(relaxed.ducks == 0);
+}
+
+TEST("detector: a voice blast that starts midway through a pass is cut on that pass") {
+    for (double into : {1.0, 3.0, 5.0, 6.5}) {
+        Sim s(Profile::Voice);
+        s.play(sig::speech(4000, 0.4));
+        s.play(sig::silence(into) + sig::blast(200 - into));
+        CHECK(s.ducks == 1);
+        CHECK(s.changes.size() >= 1 && s.changes[0].first <= 4010);
+    }
+}
+TEST("detector: someone talking loudly is not turned down") {
+    for (double peak : {0.9, 1.0}) {
+        Sim s(Profile::Voice);
+        for (unsigned i = 0; i < 4; ++i) s.play(sig::speech(15000, peak, 200 + i));
+        CHECK(s.ducks == 0);
+    }
+}
+TEST("detector: a soft ping in a silent call is left alone") {
+    Sim s(Profile::Voice);
+    Signal ping = sig::sine(1000, 0.5, 600);
+    for (size_t i = 0; i < ping.size(); ++i) ping[i] *= float(std::exp(-double(i) / sig::kRate / 0.15));
+    s.play(sig::silence(3000));
+    for (int i = 0; i < 4; ++i) s.play(ping + sig::silence(2000));
+    CHECK(s.ducks == 0);
+}
+TEST("detector: a music bot in a voice app is accepted after a moment") {
+    Sim s(Profile::Voice);
+    s.play(sig::speech(4000, 0.4) + scaled(sig::loudMusic(10000, 1.0), 0.8));
+    s.lowMs = 0;
+    s.play(scaled(sig::loudMusic(30000, 1.0), 0.8));
+    CHECK(s.lowMs < 1500);
+}
+TEST("detector: a blast after loud music is silenced, not pumped") {
+    for (Profile p : {Profile::Voice, Profile::Game, Profile::Media}) {
+        Sim s(p);
+        s.play(sig::speech(4000, 0.4) + scaled(sig::loudMusic(20000, 1.2), p == Profile::Voice ? 0.7 : 1.0));
+        s.play(sig::silence(2000));
+        s.ducks = s.mutes = 0;
+        s.heardMs = 0;
+        s.play(sig::blast(3000));
+        CHECK(s.ducks == 1);
+        CHECK(s.mutes == 1);
+        CHECK(s.heardMs <= 60);
+    }
+}
+TEST("detector: a painful tone stays down for as long as it lasts") {
+    for (Profile p : {Profile::Voice, Profile::Game, Profile::Media}) {
+        Sim s(p);
+        s.play(sig::speech(4000, 0.4));
+        s.heardMs = 0;
+        s.play(sig::sine(1000, 0.9, 4000));
+        CHECK(s.heardMs <= 130);
+    }
+}
+TEST("detector: stuttering bursts are caught in every profile") {
+    for (Profile p : {Profile::Voice, Profile::Game, Profile::Media}) {
+        Sim s(p);
+        Signal bursts = sig::speech(4000, 0.4);
+        for (int i = 0; i < 75; ++i) bursts += sig::square(1000, 1, 10) + sig::silence(30);
+        s.play(bursts);
+        CHECK(s.mutes >= 1);
+    }
+}
+TEST("detector: a full blast is cut within 30 ms in games and players") {
+    for (Profile p : {Profile::Game, Profile::Media}) {
+        Sim s(p);
+        s.play(sig::speech(4000, 0.4));
+        s.heardMs = 0;
+        s.play(sig::blast(1000));
+        CHECK(s.heardMs <= 30);
+        CHECK(s.mutes == 1);
+    }
+}
+TEST("detector: automatic fire does not trigger the game profile") {
+    Sim s(Profile::Game);
+    Signal fire(sig::ms(4500));
+    for (int i = 0; i < 60; ++i) {
+        const Signal shot = sig::gunshot(0.9, 90 + unsigned(i));
+        const size_t at = sig::ms(66 * i);
+        for (size_t k = 0; k < shot.size() && at + k < fire.size(); ++k) fire[at + k] = std::clamp(fire[at + k] + shot[k], -1.f, 1.f);
+    }
+    s.play(sig::speech(4000, 0.4) + fire);
+    CHECK(s.ducks == 0);
+}
+TEST("detector: with the meter alone, loud but bearable sound is let through after a trial") {
+    Sim s(Profile::Voice);
+    s.exact = false;
+    s.d.setExactTrusted(false);
+    s.play(sig::speech(2000, 0.4) + scaled(sig::loudMusic(20000, 1.0), 0.8));
+    s.lowMs = 0;
+    s.play(scaled(sig::loudMusic(30000, 1.0), 0.8));
+    CHECK(s.lowMs < 5000);
+    Sim blast(Profile::Voice);
+    blast.exact = false;
+    blast.d.setExactTrusted(false);
+    blast.play(sig::speech(2000, 0.4));
+    blast.heardMs = 0;
+    blast.play(sig::blast(30000));
+    CHECK(blast.heardMs < 200);  // but a real one is only ever tested, not let through
+}
+TEST("detector: false alarms far apart do not add up") {
+    Detector d(makeTuning(Profile::Voice, Sensitivity::Balanced));
+    d.setExactTrusted(true);
+    double now = 1000;
+    for (int i = 0; i < 8; ++i) {
+        now += 3600'000;
+        d.feedFast(now, 0);
+        CHECK(d.state() == State::Ducked);
+        for (int k = 0; k < 300; ++k) {
+            now += 10;
+            d.feedExact(now, -60, -60);
+            d.update(now);
+        }
+        d.feedFast(now, 0);  // three seconds later it listens again
+        CHECK(d.state() == State::Ducked);
+        d.release(now);
+    }
 }
 
 // ---------------------------------------------------------------- journal
@@ -447,29 +588,59 @@ TEST("journal: sessions match across a changed disk volume number only") {
     dev[25] = 'f';
     CHECK(!sameSession(kId, dev));
 }
+TEST("journal: volumes we set are told apart from every slider position") {
+    for (int percent = 0; percent <= 100; ++percent) CHECK(!looksOurs(float(percent) / 100));
+    for (float user : {1.f, 0.8f, 0.55f, 0.3f, 0.07f, 0.02f, 0.01f})
+        for (double gain : {0.00001, 0.01, 0.05, 0.0713, 0.2, 0.5, 0.97}) {
+            const float v = markedVolume(float(user * gain), user);
+            CHECK(looksOurs(v));
+            CHECK(v <= float(user * gain) + 1e-7f);                         // never louder than intended
+            if (user * gain > 0.0005) CHECK(ampToDb(v) > ampToDb(user * gain) - 2);  // and not noticeably quieter
+        }
+    CHECK(markedVolume(0.8f, 0.8f) == 0.8f);  // the user's own volume is given back exactly
+}
+TEST("journal: a failed write is reported and repeated until it works") {
+    const auto folder = std::filesystem::temp_directory_path() / (L"ae-unit-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::remove_all(folder);
+    std::atomic<int> failing{-1};
+    {
+        JournalStore store((folder / L"volumes.journal").wstring(), [&](bool on) { failing = on; });
+        store.submit({false, {{kId, 0.8f, 0.8f, false}}});
+        store.flush();  // must not hang
+        CHECK(failing == 1);
+        std::filesystem::create_directories(folder);
+        // It tries again every second, but a virus scanner can hold up a single write.
+        const double from = nowMs();
+        while (failing && nowMs() - from < 15000) Sleep(20);
+        CHECK(failing == 0);
+        if (nowMs() - from > 1500) std::printf("  (the second write took %.0f ms)\n", nowMs() - from - 1000);
+        const Journal j = store.load();
+        CHECK(!j.clean && j.entries.size() == 1);
+    }
+    std::filesystem::remove_all(folder);
+}
 TEST("journal: an app we left turned down is restored") {
-    const JournalEntry e{kId, 0.8f, 0.04f, true};
-    CHECK(shouldRestore(e, false, 0.04f, 0.05f, 0.00001f));
-    CHECK(shouldRestore(e, false, 0.000008f, 0.05f, 0.00001f));  // muted right after the last write
-    CHECK(shouldRestore(e, true, 0.04f, 0.05f, 0.00001f));       // Discord closed while it was down
+    const float ducked = markedVolume(0.04f, 0.8f);
+    const JournalEntry e{kId, 0.8f, ducked, true};
+    CHECK(shouldRestore(e, false, ducked));
+    CHECK(shouldRestore(e, false, 0.000008f));  // muted right after the last write
+    CHECK(shouldRestore(e, true, ducked));      // Discord closed while it was down
 }
 TEST("journal: a volume the user picked later is left alone") {
-    const JournalEntry e{kId, 0.8f, 0.04f, true};
-    CHECK(!shouldRestore(e, false, 0.5f, 0.05f, 0.00001f));
-    CHECK(!shouldRestore(e, false, 0.8f, 0.05f, 0.00001f));
-    CHECK(!shouldRestore(e, false, 1.0f, 0.05f, 0.00001f));
-    CHECK(!shouldRestore(e, false, 0.0f, 0.05f, 0.00001f));
+    const JournalEntry e{kId, 0.8f, markedVolume(0.04f, 0.8f), true};
+    for (float v : {0.f, 0.04f, 0.05f, 0.5f, 0.8f, 1.f}) CHECK(!shouldRestore(e, false, v));
 }
 TEST("journal: power lost in the instant before the state was written") {
+    const float ducked = markedVolume(0.04f, 0.8f);
     const JournalEntry e{kId, 0.8f, 0.8f, false};
-    CHECK(shouldRestore(e, false, 0.04f, 0.05f, 0.00001f));
-    CHECK(shouldRestore(e, false, 0.000008f, 0.05f, 0.00001f));
-    CHECK(!shouldRestore(e, true, 0.04f, 0.05f, 0.00001f));  // clean exit: the user chose 4 %
-    CHECK(!shouldRestore(e, false, 0.3f, 0.05f, 0.00001f));
+    CHECK(shouldRestore(e, false, ducked));
+    CHECK(shouldRestore(e, false, 0.000008f));
+    CHECK(!shouldRestore(e, true, ducked));  // clean exit: nothing was left to give back
+    CHECK(!shouldRestore(e, false, 0.3f));
 }
-TEST("journal: a fade that was cut short is restored") {
-    const JournalEntry e{kId, 0.8f, 0.31f, true};
-    CHECK(shouldRestore(e, false, 0.31f, 0.05f, 0.00001f));
+TEST("journal: a fade that was cut short is restored wherever it stopped") {
+    const JournalEntry e{kId, 0.8f, markedVolume(0.31f, 0.8f), true};
+    for (float v = 0.045f; v < 0.795f; v += 0.013f) CHECK(shouldRestore(e, false, markedVolume(v, 0.8f)));
 }
 
 // ---------------------------------------------------------------- app

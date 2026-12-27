@@ -52,10 +52,12 @@ Tuning makeTuning(Profile profile, Sensitivity sensitivity) {
     switch (profile) {
         case Profile::Voice: break;  // the defaults
         case Profile::Game:
-            t.jumpDb = 14; t.floorDb = -9; t.ceilDb = -3.5; t.sustain = 8; t.initialBaselineDb = -20;
+            t.jumpDb = 14; t.floorDb = -8; t.ceilDb = -4; t.sustain = 8; t.steepDb = 2.5; t.mostPerPass = 5;
+            t.initialBaselineDb = -20;
             break;
         case Profile::Media:
-            t.jumpDb = 14; t.floorDb = -8; t.ceilDb = -3; t.sustain = 6; t.initialBaselineDb = -18;
+            t.jumpDb = 14; t.floorDb = -8; t.ceilDb = -4; t.sustain = 8; t.steepDb = 2.5; t.mostPerPass = 5;
+            t.initialBaselineDb = -18;
             break;
     }
     if (sensitivity == Sensitivity::Relaxed) { t.jumpDb += 3; t.floorDb += 3; t.ceilDb += 2; }

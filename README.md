@@ -1,6 +1,6 @@
 # Anti-Earrape
 
-A tiny Windows tray app that catches sudden ear-splitting noise and turns down the app that made it, usually within a hundredth of a second. When the noise stops, the volume goes back to exactly where you had it.
+A tiny Windows tray app that catches sudden ear-splitting noise and turns down the app that made it. In voice chat that takes about a hundredth of a second. When the noise stops, the volume goes back to exactly where you had it.
 
 It works with Discord, TeamSpeak, games, browsers, music players and anything else that shows up in the Windows volume mixer.
 
@@ -22,8 +22,10 @@ If you move the app's slider yourself while it is turned down, your setting wins
 Windows remembers the volume of every app, so a crash at the wrong moment could leave Discord at 5 % for good. To prevent that:
 
 - Your volumes are written to disk *before* anything is ever turned down.
-- A second, sleeping copy of the program watches the first. If it is killed or crashes, the volumes are back about 20 milliseconds later.
-- After a power cut or a Windows crash, they are restored when Anti-Earrape next starts. An app that is not running yet is fixed as soon as it plays sound.
+- A second, sleeping copy of the program watches the first. If it is killed or crashes, the volumes are back about 20 milliseconds later. If the sleeping copy itself is ended, a new one is started.
+- After a power cut or a Windows crash, or if both copies are ended at the same moment, volumes are restored when Anti-Earrape next starts. An app that is not running yet is fixed as soon as it plays sound.
+- Every volume it sets is a hair off a round percentage. That is how it recognises its own work later and never overrides a low volume you picked yourself.
+- If your disk refuses to save, the tray icon and the panel say so.
 - "Restore all volumes now" is in the panel and in the tray menu.
 
 ## Install
@@ -49,7 +51,11 @@ To remove it, switch off "Start with Windows", choose Exit from the tray menu, t
 | Media | Browsers, music and video players | only extreme noise |
 | Leave alone | Apps you never want touched | nothing |
 
-The small line on each level bar marks where that app gets stopped.
+The small line on each level bar marks where that app gets stopped. It moves as the app's normal loudness changes, so a loud talker or a music bot is accepted after a moment.
+
+Clip recorders such as Medal replay other apps' sound silently. They are recognised and left alone.
+
+To change how far an app is lowered, exit the program and edit `duck` in `%LOCALAPPDATA%\Anti-Earrape\settings.ini`. It is a percentage from 1 to 50.
 
 You can also pause protection for 10 minutes or an hour from the tray menu.
 
@@ -59,11 +65,14 @@ Measured on Windows 11 with an i9-14900KF, playing blasts at random moments thro
 
 | | |
 |---|---|
-| Blast that reaches your ears | 8.5 ms typical, 12.1 ms at worst |
+| Blast that reaches your ears, Voice mode | 9.3 ms typical, 12.1 ms at worst |
+| The same in Game and Media mode | 21 ms typical, 30 ms at worst |
 | Volume back after a one-off blast | about 0.45 s after it stops |
 | CPU while an app plays | 0.4 % of one core |
 | CPU while nothing plays | none measurable |
 | Memory | about 5 MB, plus 1.4 MB for the guard |
+
+Game and Media mode wait for a second or third 10 ms step, because a gunshot or a drum hit is over by then and a blast is not. These figures are for full-scale noise. A less extreme sound takes longer to be sure about.
 
 `tests/e2e.cpp` repeats these measurements on your own machine, at a level you cannot hear.
 
@@ -72,6 +81,8 @@ Measured on Windows 11 with an i9-14900KF, playing blasts at random moments thro
 - **The first few milliseconds get through.** Windows mixes sound in 10 ms steps, and a new volume applies from the next step. You hear a short click where the blast would have been. Only an audio driver could do better.
 - **It turns down the whole app.** Windows gets one mixed stream from Discord, so everyone in the call is quiet for that moment, not only the person screaming.
 - **It cannot reach apps that bypass the Windows mixer**, such as audio software using ASIO or exclusive mode.
+- **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment, and a sharp full-volume ping can too.
+- **Screen readers cannot read the panel.** The tray menu has all the same controls and works with them.
 - **It is not certified hearing protection.** Keep your overall volume sensible.
 
 It needs 64-bit Windows 10 version 2004 or newer. So far it has been tested on Windows 11 only.

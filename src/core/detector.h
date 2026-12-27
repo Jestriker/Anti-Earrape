@@ -65,6 +65,7 @@ private:
     };
 
     void trigger(double now, Source source, double levelDb);
+    bool acceptAfterTrial(double now, double levelDb);
     void confirm(double now);
     void beginRelease(double now, double rampMs);
     void finish(double now);
@@ -73,6 +74,7 @@ private:
     void learn(double levelDb, double dtMs, double upPerSecond, double downPerSecond);
     double releaseThreshold() const;
     double evidence(double levelDb) const;
+    double needed() const;
     bool listening(double now) const;
 
     Tuning t_;
@@ -88,12 +90,17 @@ private:
     double ignoreUntil_ = -1e9;
     double fastBlockedUntil_ = -1e9;
     int falseAlarms_ = 0;
+    double falseAlarmAt_ = -1e9;
 
     bool confirmed_ = false;
     double duckedAt_ = 0;
     double triggerThreshold_ = 0;
     double lastLoud_ = -1e9;
     double lastNotQuiet_ = -1e9;
+    double energy_ = 0;          // average power while turned down
+    bool choppy_ = false;        // this catch turned out to be loud only now and then
+    double choppyAt_ = -1e9;
+    int patience_ = 0;           // how often that happened lately
     double meterPeak_ = -200;
     double trialMs_ = 4000, trialAt_ = -1e9;
     double heldSince_ = 0;

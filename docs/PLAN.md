@@ -23,4 +23,4 @@
 - [x] 5. `engine`: devices, sessions, taps, journal writer, recovery. `tests/e2e.cpp` against a real device with inaudible signals.
 - [x] 6. `app`: tray, panel, settings, start with Windows, guard process, single instance.
 - [x] 7. License, README, CI, release workflow.
-- [ ] 8. End-to-end runs, crash tests, CPU and memory measurement, review.
+- [x] 8. End-to-end runs, crash tests, CPU and memory measurement, review.
