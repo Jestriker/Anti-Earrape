@@ -7,19 +7,24 @@
 
 namespace ae {
 namespace {
+// Program names without ".exe". A star stands for any ending; it is only used
+// where no other program is likely to start the same way (Signalis is a game).
 constexpr std::wstring_view kVoice[] = {
-    L"discord", L"vesktop", L"legcord", L"armcord", L"webcord", L"ts3client", L"teamspeak", L"mumble",
-    L"ventrilo", L"guilded", L"element", L"skype", L"zoom", L"ms-teams", L"teams", L"slack", L"telegram",
-    L"whatsapp", L"signal", L"viber", L"curseforge voice", L"revolt", L"stoat", L"jitsi", L"webex"};
+    L"discord*", L"vesktop", L"legcord", L"armcord", L"webcord", L"ts3client*", L"teamspeak*", L"mumble", L"ventrilo",
+    L"guilded", L"element", L"element-desktop", L"skype", L"skypeapp", L"zoom", L"ms-teams*", L"teams", L"slack", L"telegram",
+    L"whatsapp*", L"signal", L"viber", L"curseforge voice", L"revolt", L"revolt-desktop", L"stoat", L"stoat-desktop",
+    L"jitsi*", L"webex*", L"ciscocollabhost"};
 constexpr std::wstring_view kMedia[] = {
-    L"chrome", L"msedge", L"firefox", L"opera", L"brave", L"vivaldi", L"arc", L"zen", L"librewolf", L"waterfox",
-    L"thorium", L"iexplore", L"spotify", L"vlc", L"mpc-", L"mpv", L"foobar2000", L"aimp", L"winamp", L"musicbee",
-    L"itunes", L"applemusic", L"tidal", L"deezer", L"wmplayer", L"microsoft.media.player", L"potplayer", L"plex",
-    L"obs64", L"streamlabs", L"kodi", L"stremio"};
+    L"chrome", L"chromium", L"msedge*", L"firefox", L"opera", L"brave", L"vivaldi", L"arc", L"zen", L"librewolf", L"waterfox",
+    L"thorium", L"iexplore", L"spotify*", L"vlc", L"mpc-*", L"mpv", L"mpvnet", L"foobar2000", L"aimp", L"winamp", L"musicbee",
+    L"itunes", L"applemusic", L"tidal", L"tidalplayer", L"deezer", L"wmplayer", L"microsoft.media.player", L"potplayer*",
+    L"plex", L"plexhtpc", L"plex media player", L"plexamp", L"obs64", L"obs32", L"streamlabs*", L"kodi", L"stremio*"};
 
 template <size_t N>
-bool startsWithAny(std::wstring_view exe, const std::wstring_view (&names)[N]) {
-    return std::any_of(std::begin(names), std::end(names), [&](auto n) { return exe.starts_with(n); });
+bool listed(std::wstring_view exe, const std::wstring_view (&names)[N]) {
+    if (exe.ends_with(L".exe")) exe.remove_suffix(4);
+    return std::any_of(std::begin(names), std::end(names),
+                       [&](auto n) { return n.ends_with(L'*') ? exe.starts_with(n.substr(0, n.size() - 1)) : exe == n; });
 }
 }  // namespace
 
@@ -33,8 +38,8 @@ std::wstring normalizeExe(std::wstring_view path) {
 
 Profile classify(std::wstring_view path) {
     const std::wstring exe = normalizeExe(path);
-    if (startsWithAny(exe, kVoice)) return Profile::Voice;
-    if (startsWithAny(exe, kMedia)) return Profile::Media;
+    if (listed(exe, kVoice)) return Profile::Voice;
+    if (listed(exe, kMedia)) return Profile::Media;
     return Profile::Game;
 }
 

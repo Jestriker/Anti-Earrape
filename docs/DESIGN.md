@@ -6,7 +6,7 @@ Someone on voice chat (or a game, or a video) suddenly blasts painfully loud aud
 
 ## Goals
 
-- React within one Windows audio engine period (10 ms by default).
+- React to a blast on voice chat within one Windows audio engine period (10 ms by default), and within three for games and media.
 - Turn down only the app that is blasting.
 - Always give the volume back: after the blast, on exit, after a crash, after a power cut.
 - Close to zero cost when idle and small when audio plays.
@@ -32,7 +32,7 @@ Microsoft does not document most of these. They were measured on Windows 11 (bui
 | Session volume change | Applies in about 0.1 ms to the next pass, with no fade |
 | Audio that gets through when reacting on the same pass | median 4.7 ms, worst 9.8 ms, plus the time needed to recognise a blast (2.5 ms) |
 | The finished engine, voice profile, 12 blasts at random moments | median 9.3 ms, worst 12.1 ms |
-| The same for the game and media profiles, 6 blasts each | median 21 ms, worst 30 ms |
+| The same for the game and media profiles, 6 blasts each | median 22 ms, worst 30 ms |
 | Reacting by polling every 2 or 5 ms instead | Same leak, more wake-ups |
 | Forcing a 7 ms engine period | No better, so there is no "turbo mode" |
 | Volume 0.00001 (-100 dB) | Silent, and the app's samples can still be analysed |
@@ -43,9 +43,9 @@ One engine thread sleeps until Windows finishes an audio pass on an output devic
 
 1. **Fast path.** Measure the loudness of the pass (K-weighted, over the last 10, 5 and 2.5 ms). If the output suddenly gained enough energy, read the per-app peak meters to see which app did it. Lower that app before the next pass.
 2. **Exact path.** Each playing app also has a process loopback tap that gives its own samples about 40 ms later. This learns how loud the app normally is, confirms or cancels a fast-path decision, catches blasts hidden by other audio, and tells when the blast is over.
-3. **Fallback.** If a tap is unavailable or silent (old Windows, some call streams), the peak meter decides together with the output's own level. It lets go for a test every few seconds, and if the sound turns out to be bearable it is accepted.
+3. **Fallback.** If a tap is unavailable or silent (old Windows, some call streams), the peak meter decides together with the output's own level. While the app is at 5 %, the output still shows how loud it really is, as long as nothing else drowns it out, so loud music is let go again. Once it is silenced there is nothing to measure, and it is let go for a test after 4 seconds, then after longer waits of up to 30. A blast is caught again within a pass or two. Very loud music in a voice app can stay down between tests if something else is playing at the same time.
 
-A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so its meter jumps whenever theirs does. An app whose tap stays silent while its meter copies another app's is treated as a recorder and left alone.
+A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so its meter jumps whenever theirs does. An app whose tap stays silent while its meter copies another app's is treated as a recorder and left alone, until its meter stops matching. An app that is turned down is never taken for one.
 
 ### When is it a blast?
 
@@ -62,13 +62,13 @@ Apps are treated as voice, game or media, chosen from the program name and adjus
 | State | Volume | Leaves when |
 |---|---|---|
 | Idle | user's volume | a blast is detected |
-| Ducked | 5 % of the user's volume | the blast ends, or lasts 250 ms and becomes Muted |
+| Ducked | 5 % of the user's volume | the blast ends, or lasts 250 ms and becomes Muted (125 ms for a repeat; at once if even 5 % is louder than the app normally is; both need the app's own samples) |
 | Muted | -100 dB | the blast ends |
 | Releasing | fades back over 120 ms | done, or a new blast starts |
 
 Repeated blasts lengthen the wait before release (150 ms up to 1.5 s), so spamming does not make the volume flutter. A level that is loud but below the ceiling slowly becomes the new normal, so an app that simply got louder is not kept down. Nothing above the ceiling is ever learned.
 
-While an app is down, only sound that is loud *on average* counts as the blast going on. Music and shouting are loud at the hits and quiet in between. If a catch turns out to be like that, the app is released, and for the next 30 seconds it has to be loud for one more pass before it is caught again.
+While an app is down, only sound that is loud *on average* counts as the blast going on. Music and shouting are loud at the hits and quiet in between. If a catch turns out to be like that, the app is released, and it has to be loud for one more pass before it is caught again. That lasts until it has been quieter for 30 seconds. If it is then loud on average, it is caught whatever the hits look like.
 
 If the user moves an app's slider while it is turned down, the user wins: that becomes the volume and the app is left alone.
 

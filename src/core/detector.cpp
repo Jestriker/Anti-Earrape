@@ -22,6 +22,10 @@ constexpr double kFalseAlarmMemoryMs = 60000;
 constexpr double kEnergyMs = 150;         // averaging time that tells a blast from drum hits
 constexpr double kPatienceMs = 30000;
 constexpr int kMaxPatience = 4;
+constexpr int kFastPatience = 1;          // the fast path sees a new sound for five passes only
+constexpr double kGoesOnDb = 1.5;         // average this close below the trigger level: not just hits
+constexpr double kOnlyHitsDb = 1;         // average this far below the release level: just hits
+constexpr double kSettleMs = 25;          // until the output surely carries a new volume
 constexpr double kReleaseBelow = 4;       // dB below the trigger level
 constexpr double kStrikeWindowMs = 10000;
 constexpr double kMeterCrestDb = 10;      // held speech peak minus its loudness
@@ -97,7 +101,31 @@ void Detector::feedFast(double now, double levelDb) {
     fastScore_ *= std::exp(-std::max(0.0, now - fastAt_ - 15) / kForgetMs);
     fastAt_ = now;
     fastScore_ += evidence(levelDb);
-    if (fastScore_ >= needed()) trigger(now, Source::Fast, levelDb);
+    const double enough = exactTrusted_ ? needed() : std::min(needed(), t_.sustain + kFastPatience * t_.mostPerPass);
+    if (fastScore_ >= enough) trigger(now, Source::Fast, levelDb);
+    else if (patience_ > 0 && fastScore_ >= t_.sustain) choppyAt_ = now;
+}
+
+void Detector::feedOutput(double now, double blockDb, double meanDb) {
+    if (!wantsOutput() || now < ignoreUntil_ || now - gains_.back().first < kSettleMs) return;
+    double dt = std::max(10.0, now - energyAt_);
+    energyAt_ = now;
+    if (dt > 30) {
+        // Unheard passes were quiet ones, except when it is turned down: then
+        // something else was too loud to tell.
+        if (state_ == State::Idle) energy_ *= std::exp(-(dt - 10) / kEnergyMs);
+        dt = 10;
+    }
+    energy_ += (dbToPower(meanDb) - energy_) * (1 - std::exp(-dt / kEnergyMs));
+    const double averageDb = powerToDb(energy_);
+    if (state_ == State::Idle) {
+        // It got the benefit of the doubt before, and this time it goes on.
+        if (averageDb >= threshold() - kGoesOnDb) trigger(now, Source::Fast, averageDb);
+        return;
+    }
+    if (averageDb >= releaseThreshold()) return;
+    hitsAt_ = now;
+    if (blockDb >= releaseThreshold() && averageDb < releaseThreshold() - kOnlyHitsDb) choppy_ = true;
 }
 
 void Detector::feedExact(double now, double blockDb, double meanDb) {
@@ -110,6 +138,7 @@ void Detector::feedExact(double now, double blockDb, double meanDb) {
         if (surely >= threshold()) {
             exactScore_ += evidence(surely);
             if (exactScore_ >= needed()) trigger(now, Source::Exact, surely);
+            else if (patience_ > 0 && exactScore_ >= t_.sustain) choppyAt_ = now;
         } else {
             exactScore_ *= std::exp(-10 / kForgetMs);
             const double mean = meanDb - highDb;
@@ -162,6 +191,8 @@ void Detector::feedMeter(double now, double peakDb) {
     if (state_ == State::Idle) return;
 
     if (now - duckedAt_ < 150) meterPeak_ = std::max(meterPeak_, peakDb);
+    // The meter holds each hit for 129 ms, so it cannot see the gaps in between.
+    if (now - hitsAt_ < 50) return;
     if (peakDb >= std::max(triggerThreshold_ + 2, meterPeak_ - 3)) lastLoud_ = lastNotQuiet_ = now;
     current_.levelDb = std::max(current_.levelDb, peakDb - kReleaseBelow);
 }
@@ -187,6 +218,8 @@ void Detector::trigger(double now, Source source, double levelDb) {
     current_.levelDb = std::max(current_.levelDb, levelDb);
     triggerThreshold_ = threshold();
     energy_ = dbToPower(levelDb);
+    energyAt_ = now;
+    hitsAt_ = -1e9;
     choppy_ = false;
     state_ = State::Ducked;
     duckedAt_ = lastLoud_ = lastNotQuiet_ = now;
@@ -217,8 +250,9 @@ void Detector::update(double now) {
         } else if (!exactTrusted_ && now - duckedAt_ >= trialMs_) {
             trialAt_ = now;  // the meter cannot tell loud from blasting: try letting go
             beginRelease(now, t_.rampMs);
-        } else if (state_ == State::Ducked && confirmed_ && now - lastLoud_ < 100 &&
-                   now - duckedAt_ >= (strikes_ > 0 ? t_.muteAfterMs / 2 : t_.muteAfterMs)) {
+        } else if (state_ == State::Ducked && confirmed_ && now - lastLoud_ < 100 && now - hitsAt_ >= 50 &&
+                   // Without its own samples it can only be judged until it is silent.
+                   now - duckedAt_ >= (strikes_ > 0 && exactTrusted_ ? t_.muteAfterMs / 2 : t_.muteAfterMs)) {
             state_ = State::Muted;
             current_.muted = true;
             setGain(now, t_.muteGain);

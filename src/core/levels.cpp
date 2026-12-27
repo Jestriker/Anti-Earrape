@@ -77,11 +77,11 @@ BlockLevel LevelMeter::process(const float* in, size_t frames) {
         }
     }
 
-    // A stereo pair at full scale is 1.0, and so is a full set of speakers:
-    // only channels that carry sound share the total.
-    const double loudest = *std::max_element(heard, heard + used);
-    const auto playing = std::count_if(heard, heard + used, [&](double h) { return h > loudest * 0.01; });
-    const double perChannel = channels_ >= 2 ? std::max<double>(2, double(playing)) : 1;
+    // A stereo pair at full scale is 1.0, and so is a full set of speakers.
+    // Quiet channels hardly add to the divisor, so they cannot hide a loud one.
+    double sum = 0, loudest = 0;
+    for (int c = 0; c < used; ++c) sum += heard[c], loudest = std::max(loudest, heard[c]);
+    const double perChannel = channels_ < 2 ? 1 : loudest > 0 ? std::max(2.0, sum / loudest) : 2;
     double w = 0, r = 0;
     size_t n = 0;
     for (size_t back = 1; back <= slices; ++back) {

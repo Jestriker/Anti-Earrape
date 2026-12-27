@@ -72,6 +72,19 @@ TEST("levels: sound on every speaker of a 5.1 or 7.1 device is never louder than
         CHECK_NEAR(powerToDb(l.raw), -6.02, 0.1);
     }
 }
+TEST("levels: faint sound on the other speakers does not hide a blast in front") {
+    const auto front = [](double ambience) {
+        LevelMeter m;
+        m.configure(sig::kRate, 8);
+        const Signal s = sig::sine(1000, 1, 300);
+        std::vector<float> all(s.size() * 8);
+        for (size_t i = 0; i < all.size(); ++i) all[i] = float(s[i / 8] * (i % 8 < 2 ? 1 : ambience));
+        BlockLevel l;
+        for (size_t at = 0; at + 480 <= s.size(); at += 480) l = m.process(&all[at * 8], 480);
+        return powerToDb(l.weighted);
+    };
+    for (double ambience : {0.05, 0.09, 0.11, 0.2}) CHECK_NEAR(front(ambience), front(0), 0.6);
+}
 TEST("levels: a blast that starts 7 ms into a block is still seen as loud") {
     const auto l = lastBlock(sig::silence(500 + 7) + sig::square(1000, 1, 3), 2);
     CHECK(powerToDb(l.weighted) > -4.5);
@@ -104,6 +117,19 @@ TEST("levels: the mix watch reports only what is new") {
 }
 
 // ---------------------------------------------------------------- policy
+TEST("policy: a game is not mistaken for a program whose name it starts with") {
+    for (auto game : {L"SIGNALIS.exe", L"Element TD.exe", L"ElementalWar.exe", L"ZenlessZoneZero.exe", L"Zen Pinball.exe", L"ArcRaiders.exe",
+                      L"Operator.exe", L"BraveArms.exe", L"TeamsOfRacing.exe", L"ZoomRacer.exe", L"TidalWave.exe", L"Plexus.exe"})
+        CHECK(classify(game) == Profile::Game);
+}
+TEST("policy: the usual programs are recognised under all their names") {
+    for (auto voice : {L"Discord.exe", L"DiscordPTB.exe", L"DiscordCanary.exe", L"Vesktop.exe", L"ts3client_win64.exe", L"TeamSpeak.exe", L"mumble.exe",
+                       L"Zoom.exe", L"ms-teams.exe", L"Teams.exe", L"Signal.exe", L"Element.exe", L"Skype.exe", L"WhatsApp.Root.exe", L"Telegram.exe"})
+        CHECK(classify(voice) == Profile::Voice);
+    for (auto media : {L"chrome.exe", L"msedge.exe", L"msedgewebview2.exe", L"firefox.exe", L"opera.exe", L"brave.exe", L"Arc.exe", L"zen.exe", L"Spotify.exe",
+                       L"vlc.exe", L"mpc-hc64.exe", L"mpc-be64.exe", L"mpv.exe", L"foobar2000.exe", L"PotPlayerMini64.exe", L"TIDALPlayer.exe", L"obs64.exe"})
+        CHECK(classify(media) == Profile::Media);
+}
 TEST("policy: programs are sorted into profiles") {
     CHECK(classify(L"Discord.exe") == Profile::Voice);
     CHECK(classify(L"C:\\Program Files\\TeamSpeak 3 Client\\ts3client_win64.exe") == Profile::Voice);
@@ -146,9 +172,10 @@ struct Sim {
     LevelMeter mixMeter, appMeter;
     MixWatch watch;
     std::deque<BlockLevel> late;
-    std::deque<float> peaks;
+    std::deque<float> peaks, otherPeaks;
     double now = 0;
     bool exact = true, mix = true;
+    float volume = 1;        // set by the user
     double heardMs = 0;      // time the app came out loud (above -14 dB)
     double heardEnergy = 0;
     double lowMs = 0;        // time it was not at full volume
@@ -161,31 +188,43 @@ struct Sim {
         appMeter.configure(sig::kRate, 1);
         d.setExactTrusted(true);
     }
-    void play(const Signal& app, const Signal& other = {}) {
+    // "hidden" is sound that is not in the mixer's list, such as a Windows chime.
+    void play(const Signal& app, const Signal& other = {}, const Signal& hidden = {}) {
         constexpr size_t n = 480;
         float a[n], m[n];
         for (size_t at = 0; at + n <= app.size(); at += n) {
             now += 10;
-            const float g = float(d.gain());
-            float peak = 0;
+            const float g = float(d.gain()) * volume;
+            float peak = 0, otherPeak = 0;
             for (size_t i = 0; i < n; ++i) {
                 a[i] = app[at + i] * g;
                 m[i] = a[i] + (at + i < other.size() ? other[at + i] : 0.f);
                 peak = std::max(peak, std::fabs(app[at + i]));
+                otherPeak = std::max(otherPeak, std::fabs(m[i] - a[i]));
+                if (at + i < hidden.size()) m[i] += hidden[at + i];
             }
-            peaks.push_back(peak);
-            if (peaks.size() > 13) peaks.pop_front();
-            const float held = *std::max_element(peaks.begin(), peaks.end());
+            // Windows' peak meters hold a peak for 129 ms.
+            const auto hold = [](std::deque<float>& last, float p) {
+                last.push_back(p);
+                if (last.size() > 13) last.pop_front();
+                return *std::max_element(last.begin(), last.end());
+            };
+            const float held = hold(peaks, peak), otherHeld = hold(otherPeaks, otherPeak);
             const auto level = appMeter.process(a, n);
-            if (powerToDb(level.mean) > -14) heardMs += 10;
+            if (powerToDb(level.mean) - ampToDb(volume) > -14) heardMs += 10;
             heardEnergy += level.mean;
-            if (g < 1) lowMs += 10;
+            if (g < volume) lowMs += 10;
             if (mix) {
-                const auto rise = watch.push(mixMeter.process(m, n));
+                const auto whole = mixMeter.process(m, n);
+                const auto rise = watch.push(whole);
                 const double db = powerToDb(rise.weighted) - ampToDb(g);
                 if ((d.state() == State::Idle || d.state() == State::Releasing) && db >= d.threshold() &&
                     ampToDb(held) >= powerToDb(rise.raw) - ampToDb(g) - 1)
                     d.feedFast(now, db);
+                const double soundDb = powerToDb(whole.weighted) - ampToDb(g);
+                if (d.wantsOutput() && held * g > 2 * otherHeld && ampToDb(held * g) >= powerToDb(whole.raw) - 1 &&
+                    (d.active() || soundDb >= d.threshold() - 10))
+                    d.feedOutput(now, soundDb, powerToDb(whole.mean) - ampToDb(g));
             }
             late.push_back(level);
             if (late.size() > 4) {
@@ -516,6 +555,115 @@ TEST("detector: with the meter alone, loud but bearable sound is let through aft
     blast.heardMs = 0;
     blast.play(sig::blast(30000));
     CHECK(blast.heardMs < 200);  // but a real one is only ever tested, not let through
+}
+TEST("detector: without the app's own samples, full-level music is accepted and a blast in it still caught") {
+    Sim s(Profile::Voice);
+    s.exact = false;
+    s.d.setExactTrusted(false);
+    s.play(sig::speech(2000, 0.4) + sig::loudMusic(15000, 1.0));
+    s.lowMs = 0;
+    s.play(sig::loudMusic(60000, 1.0));
+    CHECK(s.lowMs < 3000);
+    s.play(sig::silence(200));
+    s.heardMs = 0;
+    for (double peak : {1.0, 0.8}) {
+        const int before = s.ducks;
+        s.play(sig::blast(1500, peak));
+        CHECK(s.ducks > before);
+        s.play(sig::silence(6000));
+    }
+    CHECK(s.heardMs <= 120);
+}
+TEST("detector: without the app's own samples, a blast that goes on is only ever tested, at any loudness") {
+    using enum Sensitivity;
+    const struct { Profile profile; Sensitivity sensitivity; double peak; } cases[] = {
+        {Profile::Voice, Balanced, 0.65}, {Profile::Voice, Balanced, 0.6}, {Profile::Voice, Relaxed, 0.8},
+        {Profile::Voice, Strict, 0.45},   {Profile::Game, Balanced, 0.75}, {Profile::Media, Strict, 0.55},
+        {Profile::Game, Relaxed, 1.0},    {Profile::Voice, Balanced, 1.0}, {Profile::Media, Balanced, 1.0}};
+    for (const auto& c : cases) {
+        Sim s(c.profile, c.sensitivity);
+        s.exact = false;
+        s.d.setExactTrusted(false);
+        s.play(sig::speech(4000, 0.4));
+        s.heardMs = 0;
+        s.play(sig::blast(25000, c.peak));
+        CHECK(s.ducks > 0);
+        CHECK(s.heardMs <= 100);
+    }
+}
+TEST("detector: without the app's own samples, music does not open the door for a pulsed blast") {
+    for (const auto& [on, off] : {std::pair{10, 10}, {20, 20}, {30, 10}, {20, 10}, {10, 5}, {40, 10}, {60, 40}}) {
+        for (int hits : {0, 6}) {
+            Sim s(Profile::Voice);
+            s.exact = false;
+            s.d.setExactTrusted(false);
+            s.play(sig::speech(2000, 0.4) + sig::loudMusic(30000, 1.0));
+            // Somebody may also try to wear the detector down with single loud hits first.
+            for (int i = 0; i < hits; ++i) s.play(sig::blast(30) + sig::silence(700));
+            s.play(sig::speech(3000, 0.4));
+            Signal pulses = sig::blast(8000);
+            for (size_t i = 0; i < pulses.size(); ++i)
+                if (i % sig::ms(on + off) >= sig::ms(on)) pulses[i] = 0;
+            const int before = s.mutes;
+            s.heardMs = 0;
+            s.play(pulses);
+            CHECK(s.mutes > before);
+            CHECK(s.heardMs <= 250);
+        }
+    }
+}
+TEST("detector: without the app's own samples, quieter blasts after very loud music are still cut at once") {
+    for (double peak : {0.65, 0.7, 0.75, 0.8, 1.0}) {
+        Sim s(Profile::Voice);
+        s.exact = false;
+        s.d.setExactTrusted(false);
+        s.play(sig::speech(2000, 0.4) + sig::loudMusic(12000, 1.6) + sig::speech(3000, 0.4, 5));
+        s.heardMs = 0;
+        s.play(sig::blast(3000, peak));
+        CHECK(s.heardMs <= 60);
+    }
+}
+TEST("detector: without the app's own samples, a blast with gaps after gunshots is not taken for more shots") {
+    for (const auto& [on, off] : {std::pair{60, 40}, {100, 100}}) {
+        Sim s(Profile::Game, Sensitivity::Relaxed);
+        s.exact = false;
+        s.d.setExactTrusted(false);
+        s.play(sig::speech(2000, 0.4));
+        for (int i = 0; i < 12; ++i) s.play(sig::gunshot(1.0) + sig::silence(300));
+        s.play(sig::speech(3000, 0.4, 5));
+        Signal gaps = sig::blast(3000);
+        for (size_t i = 0; i < gaps.size(); ++i)
+            if (i % sig::ms(on + off) >= sig::ms(on)) gaps[i] = 0;
+        s.heardMs = 0;
+        s.play(gaps);
+        CHECK(s.heardMs <= 120);
+    }
+}
+TEST("detector: a Windows chime is not blamed on a quiet app") {
+    for (double chime : {0.2, 0.3, 0.6}) {
+        Sim s(Profile::Voice);
+        s.exact = false;
+        s.d.setExactTrusted(false);
+        s.volume = 0.1f;
+        s.play(sig::speech(2000, 0.4) + sig::loudMusic(12000, 1.0) + sig::speech(3000, 0.4, 5));
+        CHECK(s.d.wantsOutput());  // it was loud in hits a moment ago
+        const int before = s.ducks;
+        s.play(sig::speech(1400, 0.4, 6), {}, sig::sine(1000, chime, 400));
+        CHECK(s.ducks == before);
+    }
+}
+TEST("detector: with nothing but the meter, tests let next to nothing of a blast through") {
+    for (Profile p : {Profile::Voice, Profile::Game, Profile::Media}) {
+        Sim s(p);
+        s.exact = s.mix = false;
+        s.d.setExactTrusted(false);
+        s.d.setMeterOnly(true);
+        s.play(sig::speech(4000, 0.4));
+        s.heardMs = 0;
+        for (int i = 0; i < 40; ++i) s.play(sig::blast(1000));
+        CHECK(s.ducks > 0);
+        CHECK(s.heardMs <= 100);
+    }
 }
 TEST("detector: false alarms far apart do not add up") {
     Detector d(makeTuning(Profile::Voice, Sensitivity::Balanced));

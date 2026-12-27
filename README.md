@@ -12,7 +12,7 @@ It works with Discord, TeamSpeak, games, browsers, music players and anything el
 
 1. It learns how loud each app normally is, and watches the sound going to your headphones.
 2. When an app suddenly gets far louder than that, its volume drops to 5 %.
-3. If it is still blasting after a quarter of a second, it is silenced completely.
+3. If it is still blasting after a quarter of a second, it is silenced completely. Repeat offenders are silenced sooner.
 4. Once the noise has stopped, the volume fades back up in about a tenth of a second. If someone keeps doing it, the app stays down a little longer each time.
 
 If you move the app's slider yourself while it is turned down, your setting wins.
@@ -42,7 +42,7 @@ To remove it, switch off "Start with Windows", choose Exit from the tray menu, t
 
 **Sensitivity** applies to all apps. Try Relaxed if it reacts to things you wanted to hear, and Strict if too much gets through.
 
-**The menu next to each app** picks how it is judged. It is chosen automatically:
+**The menu next to each app** picks how it is judged. It is chosen from the program's name, and you can change it:
 
 | Mode | Made for | Reacts to |
 |---|---|---|
@@ -66,22 +66,22 @@ Measured on Windows 11 with an i9-14900KF, playing blasts at random moments thro
 | | |
 |---|---|
 | Blast that reaches your ears, Voice mode | 9.3 ms typical, 12.1 ms at worst |
-| The same in Game and Media mode | 21 ms typical, 30 ms at worst |
+| The same in Game and Media mode | 22 ms typical, 30 ms at worst |
 | Volume back after a one-off blast | about 0.45 s after it stops |
-| CPU while an app plays | 0.4 % of one core |
+| CPU while an app plays | about 0.4 % of one core |
 | CPU while nothing plays | none measurable |
 | Memory | about 5 MB, plus 1.4 MB for the guard |
 
 Game and Media mode wait for a second or third 10 ms step, because a gunshot or a drum hit is over by then and a blast is not. These figures are for full-scale noise. A less extreme sound takes longer to be sure about.
 
-`tests/e2e.cpp` repeats these measurements on your own machine, at a level you cannot hear.
+`tests/e2e.cpp` repeats the speed and CPU measurements on your own machine, at a level you cannot hear.
 
 ## What it cannot do
 
 - **The first few milliseconds get through.** Windows mixes sound in 10 ms steps, and a new volume applies from the next step. You hear a short click where the blast would have been. Only an audio driver could do better.
 - **It turns down the whole app.** Windows gets one mixed stream from Discord, so everyone in the call is quiet for that moment, not only the person screaming.
 - **It cannot reach apps that bypass the Windows mixer**, such as audio software using ASIO or exclusive mode.
-- **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment, and a sharp full-volume ping can too.
+- **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment, and a sharp full-volume ping can too. A few apps do not let Windows share their sound. In those, very loud music can stay down for longer.
 - **Screen readers cannot read the panel.** The tray menu has all the same controls and works with them.
 - **It is not certified hearing protection.** Keep your overall volume sensible.
 
@@ -89,7 +89,7 @@ It needs 64-bit Windows 10 version 2004 or newer. So far it has been tested on W
 
 ## Privacy
 
-Nothing is recorded, saved or sent. Sound is measured in memory and thrown away. The app has no network code, does not inject anything into other programs and does not open their processes. It uses the same Windows interface as the volume mixer.
+No sound is recorded, saved or sent. It is measured in memory and thrown away. The only things written to disk are your settings and a short list of apps that played sound with their volumes, both in `%LOCALAPPDATA%\Anti-Earrape`. The app has no network code, does not inject anything into other programs and does not open their processes. It uses the same Windows interface as the volume mixer.
 
 ## Build it yourself
 

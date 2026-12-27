@@ -595,18 +595,26 @@ private:
 
     void react(Endpoint& ep, const BlockLevel& level) {
         const auto rise = ep.watch.push(level);
-        if (rise.weighted <= 0 || !settings_.enabled) return;
+        if (!settings_.enabled) return;
         const double riseDb = powerToDb(rise.weighted) + options_.calibrationDb;
         const double rawDb = powerToDb(rise.raw) + options_.calibrationDb;
+        const double loudDb = powerToDb(level.weighted) + options_.calibrationDb;
+        const double meanDb = powerToDb(level.mean) + options_.calibrationDb;
+        const double totalDb = powerToDb(level.raw) + options_.calibrationDb;
         bool peaksRead = false;
         for (auto& [pid, app] : apps_) {
-            const State state = app->detector.state();
-            if (!watched(*app) || state == State::Ducked || state == State::Muted) continue;
+            auto& detector = app->detector;
+            const State state = detector.state();
+            const bool lowered = state == State::Ducked || state == State::Muted;
+            const bool judge = detector.wantsOutput();
+            if (!watched(*app) || (!judge && (lowered || rise.weighted <= 0))) continue;
             float volume = 0;
             eachSession(*app, [&](Session& s) { if (s.endpoint == &ep && s.audible()) volume = std::max(volume, s.applied); });
             if (volume <= 0) continue;
             const double volumeDb = ampToDb(volume);
-            if (riseDb - volumeDb < app->detector.threshold()) continue;
+            const bool louder = !lowered && riseDb - volumeDb >= detector.threshold();
+            const bool judgeNow = judge && (lowered || loudDb - volumeDb >= detector.threshold() - 10);
+            if (!louder && !judgeNow) continue;
 
             // Something got loud. The meters cost a call into Windows each, so
             // they are only read now, to find out which app it was.
@@ -625,11 +633,14 @@ private:
                     others = std::max(others, played);
                 }
             }
-            if (mine < rawDb - volumeDb - 1) continue;               // too quiet to have caused it
-            if (mine < -3 && others > minePlayed - 6) continue;      // cannot tell: leave it to the exact path
-            app->detector.feedFast(now_, riseDb - volumeDb);
-            if (app->detector.active()) {
-                app->detector.update(now_);
+            const bool alone = others <= minePlayed - 6;
+            // Not if it is too quiet to have caused it. If that is hard to
+            // tell, leave it to the exact path.
+            if (louder && mine >= rawDb - volumeDb - 1 && (mine >= -3 || alone)) detector.feedFast(now_, riseDb - volumeDb);
+            // Some sounds, such as Windows' own, are in the output but not in the list.
+            if (judgeNow && alone && minePlayed >= totalDb - 1) detector.feedOutput(now_, loudDb - volumeDb, meanDb - volumeDb);
+            if (detector.active()) {
+                detector.update(now_);
                 applyGain(*app);
             }
         }
@@ -767,7 +778,7 @@ private:
             BYTE* data = nullptr;
             DWORD flags = 0;
             if (FAILED(hr = app.tap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT
+            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT || app.pid == options_.deafPid
                                          ? BlockLevel{}
                                          : app.tapMeter.process(reinterpret_cast<const float*>(data), frames);
             app.tap->ReleaseBuffer(frames);
@@ -801,13 +812,15 @@ private:
     // They give themselves away: they make no sound, but their meter always
     // reads what another app is playing.
     void spotRecorder(App& app, double peak) {
-        if (peak < kHeardDb || now_ - app.lastEchoCheck < kPeriodicMs - 5) return;
+        if (now_ - app.lastEchoCheck < kPeriodicMs - 5) return;
         app.lastEchoCheck = now_;
         const auto silent = [&](const App& a) { return a.tap && now_ - a.lastTapSound > 500; };
-        if (!app.recorder && !silent(app)) {
+        // An app that is turned down has been loud itself, whatever its tap says.
+        if (!app.recorder && (app.detector.active() || !silent(app))) {
             app.echoes = 0;
             return;
         }
+        if (peak < kHeardDb && app.echoes == 0) return;
         const Session* mine = nullptr;
         eachSession(app, [&](Session& s) { if (s.audible() && (!mine || s.peakDb > mine->peakDb)) mine = &s; });
         double loudest = kSilenceDb, all = 0;
@@ -820,11 +833,14 @@ private:
             loudest = std::max(loudest, played);
             all += dbToAmp(played);
         }
+        if (std::max(peak, loudest) < kHeardDb) return;  // all quiet, as a copy would be
         if (app.recorder) {
-            // Louder than all others together, and not just because its meter
-            // still holds what was there before they were turned down.
-            if (peak <= ampToDb(all) + 6) app.echoes = kEchoesNeeded;
-            else if ((app.echoes -= 2) <= 0) app.recorder = false, app.echoes = 0;
+            // Louder than all others together (and not just because its meter
+            // still holds what was there before they were turned down), or
+            // quieter than what it is supposed to copy.
+            const bool louder = peak > ampToDb(all) + 6, quieter = peak < loudest - 3;
+            if (!louder && !quieter) app.echoes = kEchoesNeeded;
+            else if ((app.echoes -= louder ? 2 : 1) <= 0) app.recorder = false, app.echoes = 0;
         } else if (ampToDb(all) > loudest + 1) {
             return;  // several apps at once: no telling what a copy would read
         } else if (std::fabs(peak - loudest) > 0.5) {

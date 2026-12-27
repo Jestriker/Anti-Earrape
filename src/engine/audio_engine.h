@@ -44,6 +44,7 @@ struct EngineOptions {
     double calibrationDb = 0;
     bool disableTaps = false;
     bool disableCapture = false;
+    unsigned long deafPid = 0;  // the tap of this process delivers nothing
 };
 
 class AudioEngine {

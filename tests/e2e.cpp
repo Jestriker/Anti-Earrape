@@ -45,7 +45,7 @@ int failed = 0;
 #define MUST(hr) \
     do { const HRESULT h_ = (hr); if (FAILED(h_)) { std::printf("%s failed: 0x%08lx\n", #hr, h_); std::exit(3); } } while (0)
 
-enum Sound : LONG { Speech, Blast, Quiet, Quit, SofterBlast, Hum };
+enum Sound : LONG { Speech, Blast, Quiet, Quit, SofterBlast, Hum, Clicks, Tone, Music };
 struct Shared {
     volatile LONG sound;
     volatile LONG offset;  // start the next sound this many samples into a buffer
@@ -85,9 +85,12 @@ ComPtr<IMMDevice> testDevice() {
 
 int player(const std::wstring& name) {
     Mapping map(name);
+    sig::Signal clicks = sig::silence(1000);  // full scale on the peak meter, yet hardly any loudness
+    const sig::Signal click = sig::sine(1000, 1, 1);
+    for (size_t i = 0; i < clicks.size(); i += sig::ms(100)) std::copy(click.begin(), click.end(), clicks.begin() + i);
     sig::Signal softer = sig::blast(1000);  // stays 4 dB below full scale
     for (float& x : softer) x *= 0.6f;
-    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000), {}, softer, sig::sine(220, 0.32, 1000)};
+    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000), {}, softer, sig::sine(220, 0.32, 1000), clicks, sig::sine(1000, 1, 1000), sig::loudMusic(4000, 1.0)};
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> render;
     MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
@@ -350,6 +353,7 @@ void company(const wchar_t* title, const wchar_t* role, bool taps, Sound otherSo
     App app(std::wstring(L"ae_e2e_") + title);
     App other(std::wstring(L"ae_e2e_other_") + title, role);
     app.volume->SetMasterVolume(kUserVolume, nullptr);
+    other.volume->SetMasterVolume(1, nullptr);  // Windows remembers one volume per program name
     other.play(otherSound);
     AudioEngine engine;
     auto o = options(app, tempJournal(title));
@@ -669,6 +673,57 @@ void cost() {
 }
 }  // namespace
 
+// Some streams reach the output but not a tap. The peak meter then has to do,
+// and the app must not be mistaken for a clip recorder.
+void deaf() {
+    App app(L"ae_e2e_deaf");
+    App other(L"ae_e2e_other_deaf");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    other.volume->SetMasterVolume(1, nullptr);
+    other.play(Clicks);
+    AudioEngine engine;
+    auto o = options(app, tempJournal(L"deaf"));
+    o.onlyPids.push_back(other.process->pid);
+    o.deafPid = app.process->pid;
+    engine.start(o, voice());
+    Sleep(2500);
+    EXPECT(isUser(app.level()), "normal speech is left alone (volume %.3f)", app.level());
+    app.play(Tone);  // keeps its exact peak when Windows converts the sample rate
+    const double t0 = nowMs();
+    EXPECT(app.waitFor(isLow, 1000), "a blast is lowered (%.0f ms after asking for it)", nowMs() - t0);
+    int up = 0;
+    while (nowMs() - t0 < 3500) { Sleep(10); up += !isLow(app.level()); }
+    EXPECT(up == 0, "and stays lowered next to an app with the same peaks (up at %d looks)", up);
+    EXPECT(engine.view().size() == 2, "both apps are in the list (%zu)", engine.view().size());
+    app.play(Speech);
+    EXPECT(app.waitFor(isUser, 8000), "the volume comes back (%.3f)", app.level());
+    EXPECT(near_(other.level(), 1), "the other app is not touched (%.3f)", other.level());
+}
+
+// Without a tap, only the output can tell mastered music from a blast.
+void music() {
+    App app(L"ae_e2e_music");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    AudioEngine engine;
+    auto o = options(app, tempJournal(L"music"));
+    o.disableTaps = true;
+    engine.start(o, voice());
+    Sleep(1500);
+    app.play(Music);
+    Sleep(6000);
+    int down = 0;
+    for (int i = 0; i < 600; ++i) { Sleep(10); down += !isUser(app.level()); }
+    EXPECT(down < 60, "loud music plays on (down at %d of 600 looks)", down);
+    app.play(Blast);
+    const double t0 = nowMs();
+    EXPECT(app.waitFor(isLow, 1000), "a blast in it is lowered (%.0f ms after asking for it)", nowMs() - t0);
+    int up = 0;
+    while (nowMs() - t0 < 6000) { Sleep(10); up += app.level() > kUserVolume / 2; }
+    EXPECT(up < 10, "and stays lowered (up at %d looks)", up);
+    app.play(Speech);
+    EXPECT(app.waitFor(isUser, 8000), "the volume comes back (%.3f)", app.level());
+}
+
 int wmain(int argc, wchar_t** argv) {
     MUST(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const std::wstring first = argc > 1 ? argv[1] : L"";
@@ -688,14 +743,18 @@ int wmain(int argc, wchar_t** argv) {
         {L"recorder", [] { company(L"recorder", L"recorder ", true); }},
         {L"talk", [] { company(L"talk", L"player ", true); }},
         {L"hum", [] { company(L"hum", L"player ", false, Hum); }},
+        {L"deaf", deaf}, {L"music", music},
         {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"cost", cost}};
+    int ran = 0;
     for (auto& [name, run] : all) {
         if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](auto a) { return !wcscmp(a, name); })) continue;
         std::printf("%ls\n", name);
         run();
+        ++ran;
     }
     std::error_code ignored;
     std::filesystem::remove_all(std::filesystem::temp_directory_path() / (L"ae-e2e-" + std::to_wstring(GetCurrentProcessId())), ignored);
+    if (!ran) return std::puts("no such test"), 1;
     std::printf("%s\n", failed ? "FAILED" : "all passed");
     return failed ? 1 : 0;
 }

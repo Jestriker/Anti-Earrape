@@ -36,6 +36,13 @@ public:
     // The app's peak meter, measured before its volume.
     void feedMeter(double now, double peakDb);
 
+    // A whole pass of the output, volume divided out, when this app clearly made
+    // nearly all of it. Stands in for feedExact() while wantsOutput().
+    void feedOutput(double now, double blockDb, double meanDb);
+    bool wantsOutput() const {
+        return !exactTrusted_ && !meterOnly_ && (state_ == State::Ducked || (state_ == State::Idle && patience_ > 0));
+    }
+
     // Whether feedExact() data can be relied on. Without it the meter decides.
     void setExactTrusted(bool trusted) { exactTrusted_ = trusted; }
     bool exactTrusted() const { return exactTrusted_; }
@@ -98,6 +105,8 @@ private:
     double lastLoud_ = -1e9;
     double lastNotQuiet_ = -1e9;
     double energy_ = 0;          // average power while turned down
+    double energyAt_ = -1e9;     // only kept by feedOutput()
+    double hitsAt_ = -1e9;       // when the output last showed that it is loud only now and then
     bool choppy_ = false;        // this catch turned out to be loud only now and then
     double choppyAt_ = -1e9;
     int patience_ = 0;           // how often that happened lately
