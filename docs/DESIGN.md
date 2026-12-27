@@ -14,7 +14,8 @@ Someone on voice chat (or a game, or a video) suddenly blasts painfully loud aud
 
 ## Non-goals
 
-- No driver, no virtual audio device, no injection into other processes. Those would allow zero leak, but they risk anti-cheat bans and broken audio.
+- No driver, no virtual audio device, no injection into other processes. They risk anti-cheat bans and broken audio.
+- Games are never delayed. A few hundredths of a second matter there.
 - No recording, no network access, no telemetry.
 - It cannot pick out one person inside Discord. Windows only sees Discord's finished mix.
 - Apps in WASAPI exclusive mode bypass the Windows mixer and cannot be protected.
@@ -36,6 +37,7 @@ Microsoft does not document most of these. They were measured on Windows 11 (bui
 | Reacting by polling every 2 or 5 ms instead | Same leak, more wake-ups |
 | Forcing a 7 ms engine period | No better, so there is no "turbo mode" |
 | Volume 0.00001 (-100 dB) | Silent, and the app's samples can still be analysed |
+| An app read at that volume, amplified back and played again | Differs from the original by -148 dB, arrives about 56 ms later including 5 ms look-ahead |
 
 ## How it works
 
@@ -45,7 +47,7 @@ One engine thread sleeps until Windows finishes an audio pass on an output devic
 2. **Exact path.** Each playing app also has a process loopback tap that gives its own samples about 40 ms later. This learns how loud the app normally is, confirms or cancels a fast-path decision, catches blasts hidden by other audio, and tells when the blast is over.
 3. **Fallback.** If a tap is unavailable or silent (old Windows, some call streams), the peak meter decides together with the output's own level. While the app is at 5 %, the output still shows how loud it really is, as long as nothing else drowns it out, so loud music is let go again. Once it is silenced there is nothing to measure, and it is let go for a test after 4 seconds, then after longer waits of up to 30. A blast is caught again within a pass or two. Very loud music in a voice app can stay down between tests if something else is playing at the same time.
 
-A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so its meter jumps whenever theirs does. An app whose tap stays silent while its meter copies another app's is treated as a recorder and left alone, until its meter stops matching. An app that is turned down is never taken for one.
+A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so its meter jumps whenever theirs does. An app whose tap stays silent while its meter copies another app's is treated as a recorder and left alone, until its meter stops matching. Its meter lags a little, so nothing is compared for a quarter of a second after a volume has moved. An app that is turned down is never taken for one.
 
 ### When is it a blast?
 
@@ -72,11 +74,30 @@ While an app is down, only sound that is loud *on average* counts as the blast g
 
 If the user moves an app's slider while it is turned down, the user wins: that becomes the volume and the app is left alone.
 
+### Delay mode (beta, off by default)
+
+The fast path can only react to sound that has already left. Delay mode is for people who would rather hear voice chat slightly late than hear the first 10 ms of a blast.
+
+The voice app is held at 0.00001 of the user's volume. A relay thread reads it through a process loopback tap, amplifies it back, and plays it on the same output from Anti-Earrape's own session. In between, the sound passes the same detector as always plus 5 ms of look-ahead, so the volume is already down when the blast gets to the front of the queue. A limiter keeps everything else at or below the threshold while the detector is still making up its mind. As everywhere else, an app the user has turned down is judged as if it were at 100 %.
+
+Reading at -100 dB makes a wrong volume dangerous: a session that is not held where it should be would come out 100 000 times too loud. These are the safeguards:
+
+- Samples more than eight times full scale cannot come from the app. They are replaced by silence for 100 ms, and if they keep coming the relay is dropped.
+- Whatever arrives, the output of the relay is never above full scale, and the limiter never lets its loudness past the threshold.
+- An app is only held if its own samples could be read just before, all its sessions are on one output, and no other program in the mixer is its parent or child. Taps include child processes.
+- The engine compares the app's peak meter with what the relay hears. If they disagree for about a second, or the relay stops making progress for 300 ms, or a call fails, the app goes back to its normal volume and the usual protection. The next try is a minute later, then two, and so on.
+- Any change of the app's volume by someone else ends the hold at once, and that volume counts as the user's.
+
+A process that freezes is worse here than elsewhere, because the held app would stay silent. While an app is held, the engine reports to the guard four times a second. If nothing comes for five seconds, the guard ends the program, restores the volumes and starts it again. After any restart by the guard, delay mode is switched off and stays off until the user turns it on.
+
+Switching over loses about 150 ms of sound, so it waits up to three seconds for a pause between words, and an app stays held until it has been quiet for a minute.
+
 ### Never leave an app turned down
 
 - Every playing app's volume is written to a small journal file **before** any blast, so saving it never delays a reaction. State changes are flushed right after.
 - Normal exit, shutdown and log-off restore everything first.
 - A second, sleeping copy of the program (the guard) waits for the main one to die. If it crashed or was killed, the guard restores the volumes, and restarts the app after a crash. The app watches the guard in turn and replaces it if it is ended.
+- A copy that is started while another one runs asks that one to close and takes over. One that does not answer within four seconds is ended, and its guard restores the volumes.
 - After a power cut, the next start reads the journal and restores each app as soon as it shows up in the mixer. A volume the user has changed since is left alone.
 - Every lowered volume carries a fingerprint: it is rounded to x.xx37 %, which no slider produces. The journal can lag behind by a step or two when the program dies in the middle of a fade, but the fingerprint still tells the program's own volumes from the user's.
 - If the journal cannot be written, protection carries on, the write is repeated every second and the tray and panel show a warning.
@@ -85,7 +106,8 @@ If the user moves an app's slider while it is turned down, the user wins: that b
 
 | Approach | Why not |
 |---|---|
-| Virtual audio driver or APO with look-ahead | Zero leak, but needs a signed driver, can break audio and worries anti-cheat |
+| Virtual audio driver or APO with look-ahead | Zero leak, but needs a signed driver, can break audio and worries anti-cheat. Delay mode gets the same result for voice apps without one |
+| Delaying every app | Games and videos would be out of step with the picture |
 | Process loopback only | About 36 ms of blast gets through instead of about 8 ms |
 | Peak meter only | Cannot tell a loud song from a distorted blast |
 | **Engine-tick fast path + exact path (chosen)** | Fastest possible without a driver, and accurate |

@@ -32,6 +32,8 @@ Windows remembers the volume of every app, so a crash at the wrong moment could 
 
 Download `Anti-Earrape.exe` from [Releases](https://github.com/Jestriker/Anti-Earrape/releases/latest), or [build it](#build-it-yourself). Put the file in a folder where it can stay, and run it. There is no installer and it does not need administrator rights.
 
+Only one copy runs at a time. If you start it again, or start a newer version, the new one closes the old one and takes over. Task Manager still lists the program twice: the second entry is the sleeping copy described above.
+
 It starts with Windows by default. The switch is on the panel, which opens when you click the tray icon.
 
 Windows may show a SmartScreen warning because the file is not code-signed.
@@ -59,6 +61,23 @@ To change how far an app is lowered, exit the program and edit `duck` in `%LOCAL
 
 You can also pause protection for 10 minutes or an hour from the tray menu.
 
+## Delay mode (beta)
+
+The switch is called "Delay voice chat (beta)" and it is off unless you turn it on.
+
+Normally the first hundredth of a second of a blast still reaches you, because Windows has already played it by the time anything can react. With the delay on, you hear voice apps about 0.06 seconds late, and Anti-Earrape uses that time to cut the blast before it plays. In the tests, nothing of 12 full-scale blasts got through.
+
+In a normal call you are unlikely to notice it, but it adds to whatever delay your voice app already has. Only apps in Voice mode are delayed. Games, browsers and music are not.
+
+To do this, Anti-Earrape turns the app down until it cannot be heard and plays its sound itself. That has a few side effects:
+
+- The Windows volume mixer shows the app at 0 %. Moving its slider there still works: the app takes the new volume, and a moment later the mixer shows 0 % again.
+- Programs that record or stream one app at a time, such as OBS with application capture, get silence from it.
+- If you share your whole screen with sound on Discord, the people in the call may hear themselves. Turn the delay off before you do.
+- Some voice apps can turn other programs down while someone talks. Discord calls this Attenuation. Set it to 0, or it may turn down the voices too.
+
+If Anti-Earrape is killed or crashes in this mode, the volume is back as fast as always. If it freezes, the sleeping copy ends it after about five seconds. After a crash or a freeze it starts again with the delay off.
+
 ## How fast and how light
 
 Measured on Windows 11 with an i9-14900KF, playing blasts at random moments through a real output device:
@@ -67,6 +86,7 @@ Measured on Windows 11 with an i9-14900KF, playing blasts at random moments thro
 |---|---|
 | Blast that reaches your ears, Voice mode | 9.3 ms typical, 12.1 ms at worst |
 | The same in Game and Media mode | 22 ms typical, 30 ms at worst |
+| The same in Voice mode with the delay on | none of 12 blasts |
 | Volume back after a one-off blast | about 0.45 s after it stops |
 | CPU while an app plays | about 0.4 % of one core |
 | CPU while nothing plays | none measurable |
@@ -78,7 +98,7 @@ Game and Media mode wait for a second or third 10 ms step, because a gunshot or 
 
 ## What it cannot do
 
-- **The first few milliseconds get through.** Windows mixes sound in 10 ms steps, and a new volume applies from the next step. You hear a short click where the blast would have been. Only an audio driver could do better.
+- **The first few milliseconds get through.** Windows mixes sound in 10 ms steps, and a new volume applies from the next step. You hear a short click where the blast would have been. For voice chat, [delay mode](#delay-mode-beta) closes that gap.
 - **It turns down the whole app.** Windows gets one mixed stream from Discord, so everyone in the call is quiet for that moment, not only the person screaming.
 - **It cannot reach apps that bypass the Windows mixer**, such as audio software using ASIO or exclusive mode.
 - **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment, and a sharp full-volume ping can too. A few apps do not let Windows share their sound. In those, very loud music can stay down for longer.
@@ -103,7 +123,7 @@ ctest --test-dir build -C Release
 
 The program is then at `build\Release\Anti-Earrape.exe`.
 
-To run the tests against your real audio device:
+To run the tests against a real audio device (one that is not your default output, if you have one):
 
 ```powershell
 cmake --build build --config Release --target e2e
@@ -118,6 +138,5 @@ build\Release\e2e.exe
 - A "test it" button that plays a harmless example
 - A signed installer
 - An overall limit per output device
-- An optional driver that delays sound slightly, so not even the first click gets through
 
 Found a false alarm or something it missed? [Open an issue](https://github.com/Jestriker/Anti-Earrape/issues) with the app's name, its mode and your sensitivity setting.

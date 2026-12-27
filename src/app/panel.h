@@ -21,6 +21,7 @@ struct PanelModel {
     std::wstring lastCatch;  // one ready-made sentence, or empty
     Sensitivity sensitivity = Sensitivity::Balanced;
     double duckPercent = 5;
+    bool delay = false, delayDropped = false;  // delay mode, and whether a crash switched it off
     bool startsWithWindows = false;
     std::vector<AppView> rows;
     std::map<std::wstring, int> catches;  // by program, since the app started
@@ -31,6 +32,7 @@ struct PanelActions {
     std::function<void(bool)> setProtection;
     std::function<void(const std::wstring& exe, Mode)> setMode;
     std::function<void(Sensitivity)> setSensitivity;
+    std::function<void(bool)> setDelay;
     std::function<void(bool)> setStartup;
     std::function<void()> restore;
     std::function<void()> about;
@@ -52,7 +54,7 @@ public:
     void refresh();
 
 private:
-    enum class Kind { None, Protection, Mode, Sensitivity, Startup, Restore, About };
+    enum class Kind { None, Protection, Mode, Sensitivity, Delay, Startup, Restore, About };
     struct Target {
         Kind kind = Kind::None;
         std::wstring exe;

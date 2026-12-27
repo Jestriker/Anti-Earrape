@@ -22,6 +22,7 @@ std::string_view trim(std::string_view s) {
 std::string serializeSettings(const EngineSettings& s) {
     std::string out = std::format("enabled = {}\nsensitivity = {}\nduck = {}\n", s.enabled ? 1 : 0,
                                   sensitivityName(s.sensitivity), s.duckPercent);
+    if (s.delay) out += "delay = 1\n";
     for (auto& [exe, mode] : s.modes)
         if (mode != Mode::Auto) out += std::format("{}{} = {}\n", kModePrefix, toUtf8(exe), modeName(mode));
     return out;
@@ -44,6 +45,8 @@ EngineSettings parseSettings(std::string_view text) {
             double percent = 0;
             const auto [rest, error] = std::from_chars(value.data(), value.data() + value.size(), percent);
             if (error == std::errc{} && percent >= 1 && percent <= 50) s.duckPercent = percent;
+        } else if (key == "delay") {
+            s.delay = value == "1";  // nothing else switches it on
         } else if (key.starts_with(kModePrefix) && key.size() > kModePrefix.size()) {
             const Mode mode = parseMode(value);
             if (mode != Mode::Auto) s.modes[normalizeExe(toWide(key.substr(kModePrefix.size())))] = mode;

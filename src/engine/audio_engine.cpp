@@ -4,10 +4,10 @@
 
 #include "engine/callbacks.h"
 
-#include <audioclientactivationparams.h>
 #include <avrt.h>
 #include <endpointvolume.h>
 #include <ksmedia.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +15,8 @@
 
 #include "core/levels.h"
 #include "engine/journal_store.h"
+#include "engine/relay.h"
+#include "engine/tap.h"
 
 namespace ae {
 namespace {
@@ -24,11 +26,23 @@ constexpr double kPassMs = 10;
 constexpr double kPeriodicMs = 200, kViewingMs = 50;
 constexpr double kHeardDb = -45;  // a meter above this means the app is making sound
 constexpr int kEchoesNeeded = 6;
+constexpr double kMetersSettleMs = 250;  // a meter holds its peaks, and a recorder hears everything a little late
 constexpr double kRescanMs = 30000;
 constexpr double kTapLingerMs = 5000, kTapRetryMs = 60000;
 constexpr double kNever = 1e18;
 constexpr size_t kMaxPending = 200;
-constexpr REFERENCE_TIME kCaptureBuffer = 2'000'000;  // 200 ms
+
+// Delay mode. The app is held at a volume nobody can hear while a relay plays it.
+constexpr double kHeldFraction = 0.00001;
+constexpr double kRelayCheckMs = 300, kRelayStartMs = 5000, kRelayGiveUpMs = 500;
+constexpr int kRelayMismatches = 3;         // checks in a row in which it did not play what the app does
+constexpr double kRelayToleranceDb = 12;
+constexpr double kRelayRetryMs = 60000, kAfterUserMs = 2000;
+constexpr double kRelayLingerMs = 60000;    // or an app that pauses would lose its first word every time
+constexpr double kPauseMs = 150, kPauseDb = -50, kPatienceMs = 3000;  // waits this long for a pause to switch over in
+constexpr float kLeastHeldVolume = 0.01f;
+constexpr double kSleptMs = 1000;           // the loop never takes that long unless the PC was asleep
+constexpr double kBeatMs = 250;
 
 bool differs(float a, float b) { return std::fabs(a - b) > kSameVolume; }
 
@@ -47,6 +61,23 @@ bool isFloat(const WAVEFORMATEX* f) {
     if (f->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
     return f->wFormatTag == WAVE_FORMAT_EXTENSIBLE && f->cbSize >= 22 &&
            reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+}
+
+std::map<DWORD, DWORD> parentProcesses() {
+    std::map<DWORD, DWORD> parents;
+    const Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W e{sizeof e};
+    for (BOOL ok = list && Process32FirstW(list.get(), &e); ok; ok = Process32NextW(list.get(), &e))
+        parents[e.th32ProcessID] = e.th32ParentProcessID;
+    return parents;
+}
+bool descends(const std::map<DWORD, DWORD>& parents, DWORD pid, DWORD from) {
+    for (int depth = 0; depth < 20; ++depth) {
+        const auto it = parents.find(pid);
+        if (it == parents.end() || it->second == 0) return false;
+        if ((pid = it->second) == from) return true;
+    }
+    return false;
 }
 
 float currentVolume(ISimpleAudioVolume* v, float fallback) {
@@ -94,6 +125,18 @@ struct App {
     double levelDb = kSilenceDb;
     double lastMeterFeed = -1e9;
 
+    std::unique_ptr<Relay> relay;  // delay mode
+    Endpoint* relayOn = nullptr;
+    bool held = false;             // at a whisper, the relay plays it
+    double relayAt = 0;            // since when it is there, or held
+    double relayRetryAt = 0, relayPause = kRelayRetryMs;
+    double noisyAt = 0;            // when it was last heard while waiting for a pause
+    double meterReadAt = 0, relayCheckAt = 0, relayPeakDb = kSilenceDb, meterPeakDb = kSilenceDb;
+    int relayMismatches = 0;
+    State relayState = State::Idle;
+    double relayThresholdDb = 0;
+
+    State state() const { return held ? relayState : detector.state(); }
     int echoes = 0;         // checks in a row in which its meter only copied another app
     double lastEchoCheck = -1e9;
     bool recorder = false;  // listens to the output instead of playing something
@@ -184,12 +227,15 @@ private:
 
         double nextPeriodic = 0, nextRescan = nowMs() + kRescanMs;
         while (!stop_) {
-            now_ = nowMs();
+            const double before = std::exchange(now_, nowMs());
+            slept_ = now_ - before > kSleptMs;
             handleRequests();
             handleMessages();
             for (auto& ep : endpoints_)
                 if (ep->running) drainEndpoint(*ep);
             for (auto& [pid, app] : apps_) {
+                watchRelay(*app);
+                if (app->held) continue;
                 drainTap(*app);
                 feedMeterWhileLowered(*app);
                 app->detector.update(now_);
@@ -206,17 +252,21 @@ private:
             }
             manageStreams();
             saveJournal();
+            beat();
             wait();  // last, so that apps already playing are watched right away
         }
 
         inbox_->close();
         for (auto& [pid, app] : apps_) {
+            dropRelay(*app);
             app->detector.release(now_);
             applyGain(*app);
         }
+        beat();
         saveJournal(true);
         store_->flush();
         disconnect();
+        Relay::waitForAll(500);
         store_.reset();
         if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
         if (SUCCEEDED(com)) CoUninitialize();
@@ -226,7 +276,7 @@ private:
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
         DWORD n = 0;
         handles[n++] = inbox_->event();
-        bool running = false, polling = false, lowered = false, recording = false;
+        bool running = false, polling = false, lowered = false, recording = false, relaying = false;
         for (auto& ep : endpoints_) {
             if (ep->running && n < MAXIMUM_WAIT_OBJECTS - 1) {
                 handles[n++] = ep->event.get();
@@ -236,8 +286,9 @@ private:
             }
         }
         for (auto& [pid, app] : apps_) {
-            lowered |= app->detector.active();
+            lowered |= !app->held && app->detector.active();
             recording |= app->recorder && now_ - app->lastPlaying < 1000;
+            relaying |= app->relay != nullptr;
         }
         DWORD timeout = DWORD(kRescanMs);
         if (polling) {  // no capture on this device: look at the meters on a timer
@@ -254,6 +305,7 @@ private:
         } else if (recording) {
             timeout = 1000;  // in case it starts to play something itself
         }
+        if (relaying) timeout = std::min(timeout, DWORD(viewing_ ? kViewingMs : kRelayCheckMs / 3));
         if (rebuildAt_ < kNever) timeout = std::min(timeout, DWORD(std::clamp(rebuildAt_ - nowMs(), 0.0, 1000.0)));
         WaitForMultipleObjects(n, handles, FALSE, timeout);
     }
@@ -270,6 +322,8 @@ private:
         }
         if (restore_.exchange(false))
             for (auto& [pid, app] : apps_) {
+                dropRelay(*app);
+                app->relayRetryAt = now_ + kRelayRetryMs;
                 app->detector.yield(now_);
                 applyGain(*app);
             }
@@ -406,6 +460,7 @@ private:
         s->control->RegisterAudioSessionNotification(s->events.Get());
         restoreIfLeftLowered(*s);
 
+        bool isNew = false;
         auto& app = apps_[s->pid];
         if (!app) {
             app = std::make_unique<App>();
@@ -413,12 +468,16 @@ private:
             app->path = programPath(id);
             app->exe = normalizeExe(app->path);
             configure(*app);
+            isNew = true;
         }
         if (s->active) app->lastPlaying = now_;
         Session& added = *s;
         sessions_.emplace(added.key, std::move(s));
         applyGain(*app);  // the app may be lowered right now
         journalDirty_ = true;
+        if (isNew)
+            for (auto& [pid, other] : apps_)
+                if (other->held && sharesSound(*other)) dropRelay(*other, true);
     }
 
     // Windows remembers the volume we set, so an app that restarts can come
@@ -458,6 +517,7 @@ private:
         if (it == sessions_.end()) return;
         const std::unique_ptr<Session> s = std::move(it->second);
         sessions_.erase(it);
+        if (const auto app = apps_.find(s->pid); app != apps_.end()) dropRelay(*app->second);
         if (s->lowered()) {
             // It ended while turned down. Fix what Windows remembers if it still
             // lets us, and check the app's next session either way.
@@ -504,6 +564,11 @@ private:
         s.userMuted = muted;
         App& app = *apps_[s.pid];
         const float current = currentVolume(s.volume.Get(), volume);
+        app.relayRetryAt = std::max(app.relayRetryAt, now_ + kAfterUserMs);
+        if (app.held) {
+            if (adoptWhileHeld(s, current)) dropRelay(app);
+            return;
+        }
         if (!differs(current, s.applied)) {
             // Only the mute switch changed, or we lowered the app right after the user's change.
             if (app.detector.active() && differs(volume, s.applied) && differs(volume, s.userVolume)) {
@@ -514,11 +579,20 @@ private:
             return;
         }
         s.userVolume = s.applied = current;
+        volumeMovedAt_ = now_;
         journalDirty_ = true;
         if (app.detector.active()) {
             app.detector.yield(now_);
             applyGain(app);
         }
+    }
+
+    // Takes over what somebody else set a held app to. We know to the digit what
+    // we set, and even "off" is a change.
+    bool adoptWhileHeld(Session& s, float current) {
+        if (std::fabs(current - s.applied) <= s.applied * 0.01f) return false;
+        s.userVolume = s.applied = current;
+        return journalDirty_ = true;
     }
 
     // ------------------------------------------------------------ apps
@@ -527,6 +601,8 @@ private:
         app.mode = it == settings_.modes.end() ? Mode::Auto : it->second;
         Tuning t = makeTuning(resolve(app.mode, app.exe), settings_.sensitivity);
         t.duckGain = std::clamp(settings_.duckPercent, 1.0, 50.0) / 100;
+        if (app.relay && !wantsRelay(app)) dropRelay(app);
+        if (app.relay) app.relay->setTuning(t);
         app.detector.setTuning(t);
         if (!watched(app)) {
             closeTap(app);  // or what it still holds would turn the app down again
@@ -551,7 +627,7 @@ private:
     }
 
     void applyGain(App& app) {
-        const float gain = float(app.detector.gain());
+        const float gain = float(app.held ? kHeldFraction : app.detector.gain());
         eachSession(app, [&](Session& s) {
             if (gain < 1 && !s.lowered()) {
                 // About to lower it: make sure we give back what the user has right now.
@@ -562,14 +638,143 @@ private:
             if (target == s.applied) return;
             if (SUCCEEDED(s.volume->SetMasterVolume(target, &kOurChange))) {
                 s.applied = target;
+                volumeMovedAt_ = now_;
                 journalDirty_ = true;
             }
         });
     }
 
     void report(App& app) {
-        if (const auto c = app.detector.takeCatch(); c && options_.onCatch)
-            options_.onCatch({app.exe, app.path, c->durationMs, c->muted});
+        if (const auto c = app.detector.takeCatch()) report(app, *c);
+    }
+    void report(const App& app, const Catch& c) {
+        if (options_.onCatch) options_.onCatch({app.exe, app.path, c.durationMs, c.muted});
+    }
+
+    // ------------------------------------------------------------ delay mode
+    bool wantsRelay(const App& app) const {
+        return settings_.delay && watched(app) && !options_.disableTaps && resolve(app.mode, app.exe) == Profile::Voice;
+    }
+
+    // The tap of a program also hears the programs it started. If one of those
+    // is in the mixer too, there is no telling whose sound it is.
+    bool sharesSound(const App& app) const {
+        if (apps_.size() < 2) return false;
+        const auto parents = parentProcesses();
+        return std::any_of(apps_.begin(), apps_.end(), [&](auto& other) {
+            return descends(parents, other.first, app.pid) || descends(parents, app.pid, other.first);
+        });
+    }
+
+    bool heldAsMeant(const App& app) {
+        bool good = true;
+        eachSession(app, [&](Session& s) { good &= s.applied <= s.userVolume * kHeldFraction * 1.01; });
+        return good;
+    }
+
+    void watchRelay(App& app) {
+        if (!app.relay && (!settings_.delay || now_ < app.relayRetryAt || !wantsRelay(app))) return;
+        Endpoint* on = nullptr;
+        bool oneOutput = true;
+        eachSession(app, [&](Session& s) {
+            if (!s.active) return;
+            oneOutput &= !on || on == s.endpoint;
+            on = s.endpoint;
+        });
+        if (!app.relay) {
+            // Only an app whose own sound could be read before, and not in the middle of a blast.
+            if (!on || !oneOutput || !app.detector.exactTrusted() || app.detector.active() || userVolume(app) < kLeastHeldVolume) return;
+            if (sharesSound(app)) app.relayRetryAt = now_ + kRelayRetryMs;
+            else startRelay(app, *on);
+            return;
+        }
+        if (!wantsRelay(app) || !oneOutput || (on && on != app.relayOn) || now_ - app.lastPlaying > kRelayLingerMs) return dropRelay(app);
+
+        auto status = app.relay->status();
+        for (const auto& c : status.catches) report(app, c);
+        const bool stuck = now_ - status.progressAt > (app.held ? kRelayCheckMs : kRelayStartMs);
+        if (stuck && slept_) return dropRelay(app);
+        if (status.phase == Relay::Phase::Failed || stuck || status.impossibleMs > kRelayGiveUpMs) return dropRelay(app, true);
+        if (!app.held) {
+            if (status.phase != Relay::Phase::Ready) return;
+            if (!app.detector.exactTrusted() || userVolume(app) < kLeastHeldVolume) {
+                app.relayAt = app.noisyAt = now_;  // the wait for a pause starts over
+                return;
+            }
+            // Switching over loses a moment of sound, so do it between words.
+            if (app.detector.active() || appPeak(app) > kPauseDb) app.noisyAt = now_;
+            const bool paused = now_ - app.noisyAt > kPauseMs, waitedEnough = now_ - app.relayAt > kPatienceMs;
+            if (!app.detector.active() && (paused || waitedEnough)) hold(app);
+            return;
+        }
+        if (!heldAsMeant(app)) return dropRelay(app, true);
+        app.relayState = status.state;
+        app.relayThresholdDb = status.thresholdDb;
+        app.levelDb = status.levelDb;
+        app.relayPeakDb = std::max(app.relayPeakDb, status.peakDb);
+        if (now_ - app.meterReadAt >= kViewingMs) {  // it holds each peak for longer than that
+            app.meterReadAt = now_;
+            app.meterPeakDb = std::max(app.meterPeakDb, appPeak(app, true));
+        }
+        if (now_ < app.relayCheckAt) return;
+        // Does it hear what the app plays, as loud as the app plays it?
+        const double off = app.relayPeakDb - app.meterPeakDb;
+        const double heardDb = kHeardDb + ampToDb(std::max(userVolume(app), kLeastHeldVolume));  // 0 while it is muted
+        const bool wrong = std::max(app.relayPeakDb, app.meterPeakDb) > heardDb && std::fabs(off) > kRelayToleranceDb;
+        app.relayMismatches = wrong ? app.relayMismatches + 1 : 0;
+        app.relayPeakDb = app.meterPeakDb = kSilenceDb;
+        app.relayCheckAt = now_ + kRelayCheckMs;
+        if (app.relayMismatches >= kRelayMismatches) return dropRelay(app, true);
+        if (now_ - app.relayAt > 5 * kRelayRetryMs) app.relayPause = kRelayRetryMs;
+    }
+
+    void startRelay(App& app, Endpoint& ep) {
+        app.relay = std::make_unique<Relay>(Relay::Options{app.pid, app.exe, ep.device, DWORD(ep.rate), options_.calibrationDb,
+                                                           inbox_, options_.relayFault});
+        app.relayOn = &ep;
+        app.relayAt = app.noisyAt = now_;
+    }
+
+    // From here on the app is only heard through the relay.
+    void hold(App& app) {
+        if (options_.onHolding && !std::exchange(holding_, true)) options_.onHolding(true);
+        closeTap(app);
+        app.held = true;
+        applyGain(app);
+        app.relay->play(app.detector, kHeldFraction, userVolume(app));
+        app.relayAt = now_;
+        app.relayState = State::Idle;
+        app.relayMismatches = 0;
+        app.relayPeakDb = app.meterPeakDb = kSilenceDb;
+        app.relayCheckAt = now_ + 2 * kRelayCheckMs;
+    }
+
+    // Lets the app be heard directly again, held down if that is where it was.
+    void dropRelay(App& app, bool failed = false) {
+        if (!app.relay) return;
+        if (auto detector = app.relay->stop()) {
+            app.detector = std::move(*detector);
+            app.detector.setExactTrusted(false);  // until it has a tap of its own again
+        }
+        for (const auto& c : app.relay->status().catches) report(app, c);
+        app.relay.reset();
+        app.relayOn = nullptr;
+        app.relayRetryAt = std::max(app.relayRetryAt, now_ + (failed ? app.relayPause : kAfterUserMs));
+        if (failed) app.relayPause *= 2;
+        if (!std::exchange(app.held, false)) return;
+        // The user may have moved more than one entry of the app at once.
+        eachSession(app, [&](Session& s) { adoptWhileHeld(s, currentVolume(s.volume.Get(), s.applied)); });
+        applyGain(app);
+    }
+
+    // While an app is held the guard wants to hear from us, or it steps in.
+    void beat() {
+        const bool holding = std::any_of(apps_.begin(), apps_.end(), [](auto& a) { return a.second->held; });
+        if (holding && now_ >= nextBeat_) {
+            nextBeat_ = now_ + kBeatMs;
+            if (options_.onBeat) options_.onBeat();
+        }
+        if (!holding && std::exchange(holding_, false) && options_.onHolding) options_.onHolding(false);
     }
 
     // ------------------------------------------------------------ output capture (fast path)
@@ -603,6 +808,7 @@ private:
         const double totalDb = powerToDb(level.raw) + options_.calibrationDb;
         bool peaksRead = false;
         for (auto& [pid, app] : apps_) {
+            if (app->held) continue;
             auto& detector = app->detector;
             const State state = detector.state();
             const bool lowered = state == State::Ducked || state == State::Muted;
@@ -633,6 +839,8 @@ private:
                     others = std::max(others, played);
                 }
             }
+            for (auto& [otherPid, other] : apps_)
+                if (other->held && other->relayOn == &ep) others = std::max(others, other->relay->playedDb());
             const bool alone = others <= minePlayed - 6;
             // Not if it is too quiet to have caused it. If that is hard to
             // tell, leave it to the exact path.
@@ -689,10 +897,10 @@ private:
             eachSession(*app, [&](Session& s) {
                 if (!s.active) return;
                 playing = true;
-                if (watched(*app)) s.endpoint->wanted = true;
+                if (watched(*app) && !app->held) s.endpoint->wanted = true;
             });
             if (playing) app->lastPlaying = now_;
-            const bool want = watched(*app) && !options_.disableTaps && now_ - app->lastPlaying < kTapLingerMs;
+            const bool want = watched(*app) && !app->held && !options_.disableTaps && now_ - app->lastPlaying < kTapLingerMs;
             if (want && !app->tapClient && !app->tapPending && playing && now_ >= app->tapRetryAt) requestTap(*app);
             if (!want && app->tapClient && !app->detector.active()) closeTap(*app);
         }
@@ -716,19 +924,8 @@ private:
 
     // ------------------------------------------------------------ process taps (exact path)
     void requestTap(App& app) {
-        AUDIOCLIENT_ACTIVATION_PARAMS params{};
-        params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
-        params.ProcessLoopbackParams.TargetProcessId = app.pid;
-        params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE;
-        PROPVARIANT v{};
-        v.vt = VT_BLOB;
-        v.blob.cbSize = sizeof params;
-        v.blob.pBlobData = reinterpret_cast<BYTE*>(&params);
         app.tapKey = ++lastKey_;
-        const auto handler = Microsoft::WRL::Make<TapActivated>(inbox_, app.tapKey);
-        ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
-        app.tapPending = SUCCEEDED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, __uuidof(IAudioClient),
-                                                               &v, handler.Get(), &operation));
+        app.tapPending = ae::requestTap(app.pid, inbox_, app.tapKey);
         if (!app.tapPending) app.tapRetryAt = now_ + kTapRetryMs;
     }
 
@@ -738,14 +935,9 @@ private:
             app->tapPending = false;
             app->tapRetryAt = now_ + kTapRetryMs;  // unless everything below works
             if (FAILED(m.result) || !m.client) return;
-            WAVEFORMATEX f{};
-            f.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
-            f.nChannels = 2;
-            f.nSamplesPerSec = 48000;
-            eachSession(*app, [&](Session& s) { if (s.active) f.nSamplesPerSec = DWORD(s.endpoint->rate); });
-            f.wBitsPerSample = 32;
-            f.nBlockAlign = 8;
-            f.nAvgBytesPerSec = f.nSamplesPerSec * 8;
+            DWORD rate = 48000;
+            eachSession(*app, [&](Session& s) { if (s.active) rate = DWORD(s.endpoint->rate); });
+            const WAVEFORMATEX f = stereoFloat(rate);
             ComPtr<IAudioCaptureClient> capture;
             if (FAILED(m.client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, kCaptureBuffer, 0, &f, nullptr)) ||
                 FAILED(m.client->GetService(IID_PPV_ARGS(&capture))) || FAILED(m.client->Start()))
@@ -778,7 +970,7 @@ private:
             BYTE* data = nullptr;
             DWORD flags = 0;
             if (FAILED(hr = app.tap->GetBuffer(&data, &frames, &flags, nullptr, nullptr))) break;
-            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT || app.pid == options_.deafPid
+            const BlockLevel level = flags & AUDCLNT_BUFFERFLAGS_SILENT || (options_.deafPid && app.pid == *options_.deafPid)
                                          ? BlockLevel{}
                                          : app.tapMeter.process(reinterpret_cast<const float*>(data), frames);
             app.tap->ReleaseBuffer(frames);
@@ -796,12 +988,13 @@ private:
     }
 
     // ------------------------------------------------------------ meters
-    double appPeak(App& app) {
+    // Before the app's volume, or as loud as the user has it.
+    double appPeak(App& app, bool atUserVolume = false) {
         double peak = kSilenceDb;
         eachSession(app, [&](Session& s) {
             if (!s.audible()) return;
             readPeak(s);
-            peak = std::max(peak, s.peakDb);
+            peak = std::max(peak, s.peakDb + (atUserVolume ? ampToDb(s.userVolume) : 0));
         });
         return peak;
     }
@@ -814,6 +1007,7 @@ private:
     void spotRecorder(App& app, double peak) {
         if (now_ - app.lastEchoCheck < kPeriodicMs - 5) return;
         app.lastEchoCheck = now_;
+        if (now_ - volumeMovedAt_ < kMetersSettleMs) return;  // they do not match now, recorder or not
         const auto silent = [&](const App& a) { return a.tap && now_ - a.lastTapSound > 500; };
         // An app that is turned down has been loud itself, whatever its tap says.
         if (!app.recorder && (app.detector.active() || !silent(app))) {
@@ -824,10 +1018,16 @@ private:
         const Session* mine = nullptr;
         eachSession(app, [&](Session& s) { if (s.audible() && (!mine || s.peakDb > mine->peakDb)) mine = &s; });
         double loudest = kSilenceDb, all = 0;
+        for (auto& [pid, other] : apps_) {
+            if (!mine || !other->held || other->relayOn != mine->endpoint) continue;
+            const double played = other->relay->playedDb();
+            loudest = std::max(loudest, played);
+            all += dbToAmp(played);
+        }
         for (auto& [key, s] : sessions_) {
             if (!mine || s->pid == app.pid || s->endpoint != mine->endpoint || !s->audible()) continue;
             const auto other = apps_.find(s->pid);
-            if (other == apps_.end() || other->second->recorder || silent(*other->second)) continue;
+            if (other == apps_.end() || other->second->recorder || other->second->held || silent(*other->second)) continue;
             readPeak(*s);
             const double played = s->peakDb + ampToDb(s->applied);
             loudest = std::max(loudest, played);
@@ -835,9 +1035,8 @@ private:
         }
         if (std::max(peak, loudest) < kHeardDb) return;  // all quiet, as a copy would be
         if (app.recorder) {
-            // Louder than all others together (and not just because its meter
-            // still holds what was there before they were turned down), or
-            // quieter than what it is supposed to copy.
+            // Louder than all others together, or quieter than what it is
+            // supposed to copy.
             const bool louder = peak > ampToDb(all) + 6, quieter = peak < loudest - 3;
             if (!louder && !quieter) app.echoes = kEchoesNeeded;
             else if ((app.echoes -= louder ? 2 : 1) <= 0) app.recorder = false, app.echoes = 0;
@@ -867,6 +1066,10 @@ private:
     void periodic() {
         bool lowered = false;
         for (auto& [pid, app] : apps_) {
+            if (app->held) {
+                lowered |= app->relayState != State::Idle;
+                continue;
+            }
             if (settings_.enabled && app->mode != Mode::Off && now_ - app->lastPlaying < 1000) spotRecorder(*app, appPeak(*app));
             lowered |= app->detector.active();
             if (!watched(*app) || now_ - app->lastPlaying > 1000) {
@@ -896,8 +1099,9 @@ private:
         }
         std::vector<AppView> view;
         for (auto& [pid, app] : apps_)
-            if (!app->recorder) view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->detector.state(),
-                            now_ - app->lastPlaying < 1000, app->levelDb, app->detector.threshold()});
+            if (!app->recorder) view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->state(),
+                            now_ - app->lastPlaying < 1000, app->levelDb,
+                            app->held ? app->relayThresholdDb : app->detector.threshold(), app->held});
         std::lock_guard lock(mutex_);
         view_ = std::move(view);
     }
@@ -932,6 +1136,7 @@ private:
 
     // Engine thread only.
     double now_ = 0;
+    double volumeMovedAt_ = -1e9;  // of any app, by us or by the user
     uint64_t lastKey_ = 0;
     ComPtr<IMMDeviceEnumerator> enumerator_;
     ComPtr<DeviceEvents> deviceEvents_;
@@ -945,6 +1150,9 @@ private:
     bool journalDirty_ = true;
     double rebuildAt_ = kNever;
     bool lowered_ = false;
+    bool holding_ = false;  // what the guard was told
+    double nextBeat_ = 0;
+    bool slept_ = false;
     Handle timer_;
 };
 

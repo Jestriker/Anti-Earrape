@@ -23,7 +23,6 @@ public:
     int run();
 
     static HWND findRunning(const Launch& launch);
-    static UINT showMessage();  // posted to a running copy to open its panel
 
 private:
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
@@ -43,12 +42,14 @@ private:
     void setMode(const std::wstring& exe, Mode mode);
     void setSensitivity(Sensitivity);
     void setStartup(bool on);
+    void setDelay(bool on);
     void applySettings(bool save = true);
     void takeCatches();
     PanelModel model();
     std::vector<AppView> rows() const;
 
     Launch launch_;
+    Pulse pulse_;   // before the guard, which listens to it
     Handle guard_;  // the guard process, watched in run()
     ULONGLONG guardAt_ = 0;
     HWND window_ = nullptr;
@@ -63,6 +64,7 @@ private:
     bool startup_ = false;
     bool viewing_ = false;
     bool saveFailing_ = false;
+    bool delayDropped_ = false;  // switched off after a crash, not by the user
 
     std::mutex mutex_;                // guards arrived_, filled by the engine thread
     std::vector<CatchEvent> arrived_;

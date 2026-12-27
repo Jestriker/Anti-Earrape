@@ -13,12 +13,21 @@ namespace ae {
 // What the guard process does once the app it watches is gone.
 enum class AfterExit { Nothing, Restore, Restart };
 AfterExit afterExit(unsigned long exitCode, double ranMs, int restarts, bool shuttingDown);
+// What the guard ends a frozen app with, so that it counts as a crash.
+inline constexpr unsigned long kFrozen = 0xC0000194;
+
+// The settings to carry on with after the guard brought the app back: without
+// delay mode, in case that was the reason.
+EngineSettings settingsAfterRestart(EngineSettings settings, int restarts);
 
 // Task Manager's "Startup apps" page stores its own switch as a small blob.
 bool startupApproved(const std::vector<uint8_t>& blob);
 
 // One row per program (Discord runs several processes), playing ones first.
 std::vector<AppView> groupByProgram(std::vector<AppView> apps);
+
+// The words next to an app's name.
+std::wstring rowNote(const AppView& row, double duckPercent, int caught);
 
 // Position on the level bar, 0 to 1.
 double meterPosition(double db);

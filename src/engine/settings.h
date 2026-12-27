@@ -13,6 +13,7 @@ struct EngineSettings {
     bool enabled = true;
     Sensitivity sensitivity = Sensitivity::Balanced;
     double duckPercent = 5;                 // volume kept while lowered
+    bool delay = false;                     // beta: play voice apps a little late, without the blasts
     std::map<std::wstring, Mode> modes;     // by lower-case program name
 
     bool operator==(const EngineSettings&) const = default;

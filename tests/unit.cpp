@@ -8,6 +8,7 @@
 #include "core/detector.h"
 #include "core/journal.h"
 #include "core/levels.h"
+#include "core/lookahead.h"
 #include "core/policy.h"
 #include "engine/journal_store.h"
 #include "engine/settings.h"
@@ -684,6 +685,227 @@ TEST("detector: false alarms far apart do not add up") {
     }
 }
 
+// ---------------------------------------------------------------- delay mode
+// The app's sound goes in packet by packet, as Windows delivers it.
+struct Delayed {
+    LookAhead ahead;
+    size_t packet;
+    double now = 0;
+    int refused = 0;
+    Signal out;
+    int ducks = 0;
+    State last = State::Idle;
+
+    explicit Delayed(Sensitivity s = Sensitivity::Balanced, size_t packetFrames = 480, double volume = 1)
+        : ahead(Detector(makeTuning(Profile::Voice, s)), sig::kRate, 0, volume), packet(packetFrames) {}
+
+    void play(const Signal& app) {
+        std::vector<float> x(packet * 2);
+        for (size_t at = 0; at + packet <= app.size(); at += packet) {
+            now += 1000.0 * double(packet) / sig::kRate;
+            for (size_t i = 0; i < packet; ++i) x[2 * i] = x[2 * i + 1] = app[at + i];
+            refused += !ahead.process(now, x.data(), packet);
+            for (size_t i = 0; i < packet; ++i) out.push_back(x[2 * i]);
+            const State state = ahead.detector().state();
+            ducks += state == State::Ducked && last != State::Ducked;
+            last = state;
+        }
+    }
+    double stop() { return ahead.detector().threshold(); }
+};
+// The loudest that any 10 ms of a sound are, in dB, wherever the 10 ms start.
+static double loudest(const Signal& s, size_t from = 0) {
+    double most = kSilenceDb;
+    for (size_t phase = 0; phase < 480; phase += 120) {
+        LevelMeter m;
+        m.configure(sig::kRate, 1);
+        for (size_t at = phase; at + 480 <= s.size(); at += 480) {
+            const auto level = m.process(s.data() + at, 480);
+            if (at >= from) most = std::max(most, powerToDb(level.weighted));
+        }
+    }
+    return most;
+}
+static size_t held() { return size_t(LookAhead::kAheadMs * sig::kRate / 1000); }
+
+TEST("delay: normal talking comes out unchanged, a few milliseconds later") {
+    for (double peak : {0.05, 0.3, 0.6}) {
+        const Signal in = sig::speech(20000, peak);
+        Delayed s;
+        s.play(in);
+        size_t changed = 0;
+        for (size_t i = held(); i < s.out.size(); ++i) changed += s.out[i] != in[i - held()];
+        CHECK(changed == 0);
+        for (size_t i = 0; i < held(); ++i) CHECK(s.out[i] == 0);
+        CHECK(s.ducks == 0 && s.refused == 0);
+    }
+}
+TEST("delay: nothing of a full blast comes out, whenever it starts") {
+    for (size_t offset = 0; offset < 480; offset += 37) {
+        Delayed s;
+        s.play(sig::speech(3000, 0.3) + Signal(offset, 0.f));
+        const size_t from = s.out.size();
+        const double stop = s.stop();
+        Signal blast(offset, 0.f);
+        blast += sig::blast(400);
+        s.play(blast);
+        size_t loud = 0;
+        for (size_t i = from; i < s.out.size(); ++i) loud += std::fabs(s.out[i]) > 0.5f;
+        CHECK(loud == 0);
+        CHECK(loudest(s.out, from) < stop + 1);
+        CHECK(s.ducks == 1);
+    }
+}
+TEST("delay: a milder blast never comes out louder than the stop either") {
+    // Barely past the stop, the detector wants to hear it for two or three packets.
+    for (double over : {0.5, 1.0, 1.5, 2.0, 2.5, 6.0})
+        for (size_t offset : {0, 100, 200, 300, 400}) {
+            Delayed s;
+            s.play(sig::speech(3000, 0.1));
+            const size_t from = s.out.size();
+            const double stop = s.stop();
+            Signal blast(offset, 0.f);
+            blast += sig::sine(1000, dbToAmp(stop + over - loudest(sig::sine(1000, 1, 500))), 60);
+            s.play(blast);
+            CHECK(loudest(s.out, from) < stop + 0.4);
+        }
+}
+TEST("delay: nor does a full blast while the detector is being patient") {
+    // Loud music has taught it that loud can be harmless, so now it waits longer.
+    Delayed s;
+    s.play(sig::speech(3000, 0.3));
+    for (unsigned i = 0; i < 3; ++i) s.play(sig::loudMusic(6000, 1.0, 20 + i));
+    s.play(sig::speech(1500, 0.3));
+    CHECK(s.ahead.detector().state() == State::Idle);
+    const size_t from = s.out.size();
+    const double stop = s.stop();
+    s.play(sig::blast(500));
+    CHECK(s.ahead.detector().active());
+    CHECK(loudest(s.out, from) < stop + 1);
+}
+TEST("delay: the talk after a blast comes back unchanged") {
+    const Signal after = sig::speech(3000, 0.3, 9);
+    Delayed s;
+    s.play(sig::speech(3000, 0.3) + sig::blast(1000));
+    CHECK(s.ahead.detector().state() == State::Muted);
+    const size_t from = s.out.size();
+    s.play(after);
+    size_t changed = 0;
+    for (size_t i = sig::ms(600); i < after.size(); ++i) changed += s.out[from + i] != after[i - held()];
+    CHECK(changed == 0);
+    CHECK(s.ahead.detector().state() == State::Idle);
+}
+TEST("delay: minutes of normal voice chat are never touched") {
+    for (double peak : {0.1, 0.5, 0.7}) {
+        Delayed s;
+        size_t changed = 0, all = 0;
+        Signal before(held(), 0.f);
+        for (unsigned i = 0; i < 14; ++i) {
+            const Signal in = sig::speech(15000, peak, 100 + i);
+            s.out.clear();
+            s.play(in);
+            for (size_t k = 0; k < s.out.size(); ++k) changed += std::fabs(s.out[k] - (k < held() ? before[k] : in[k - held()])) > 0.001f;
+            before.assign(in.end() - held(), in.end());
+            all += s.out.size();
+        }
+        CHECK(s.ducks == 0);
+        CHECK(double(changed) < 0.002 * double(all));  // the odd peak may be shaved
+    }
+}
+TEST("delay: an app the user has turned down is judged like one at full volume") {
+    const Signal in = sig::speech(3000, 0.3) + sig::blast(400) + sig::speech(3000, 0.3) + sig::blast(60, 0.5) + sig::speech(2000, 0.3);
+    Delayed full;
+    full.play(in);
+    CHECK(full.ducks > 0);
+    for (double volume : {0.5, 0.1, 0.02}) {
+        Signal turnedDown = in;
+        for (float& x : turnedDown) x = float(x * volume);
+        Delayed s(Sensitivity::Balanced, 480, volume);
+        s.play(turnedDown);
+        double off = 0;
+        for (size_t i = 0; i < s.out.size(); ++i) off = std::max(off, std::fabs(s.out[i] / volume - full.out[i]));
+        CHECK_NEAR(off, 0, 1e-4);
+        CHECK(s.ducks == full.ducks);
+        CHECK_NEAR(s.stop(), full.stop(), 0.01);
+        CHECK_NEAR(s.ahead.levelDb(), full.ahead.levelDb(), 0.01);
+    }
+}
+TEST("delay: works with any packet size") {
+    for (size_t packet : {128, 441, 480, 1056, 4800}) {
+        Delayed s(Sensitivity::Balanced, packet);
+        s.play(sig::speech(3000, 0.3));
+        CHECK(s.ducks == 0);
+        const size_t from = s.out.size();
+        s.play(sig::blast(500));
+        CHECK(loudest(s.out, from) < -5);
+        CHECK(s.ahead.detector().active());
+    }
+}
+TEST("delay: a volume that is not what we set is never heard") {
+    // The user drags the slider up while the app is held at a whisper: what
+    // arrives is then amplified a thousand times or more.
+    for (double wrong : {1000.0, 100000.0}) {
+        Delayed s;
+        s.play(sig::speech(3000, 0.3));
+        const size_t from = s.out.size();
+        s.play(scaled(sig::speech(500, 0.3, 5), wrong));
+        CHECK(s.refused > 0);
+        CHECK(loudest(s.out, from) < s.stop() + 1);
+        float most = 0;
+        for (size_t i = from; i < s.out.size(); ++i) most = std::max(most, std::fabs(s.out[i]));
+        CHECK(most <= 1);
+    }
+    // Even faint noise, which could pass for a sound at that volume, stays bearable.
+    std::mt19937 rng(3);
+    std::uniform_real_distribution<float> u(-1, 1);
+    Signal hiss(sig::ms(500));
+    for (float& x : hiss) x = 2 * u(rng);
+    Delayed s;
+    s.play(sig::speech(3000, 0.3));
+    const size_t from = s.out.size();
+    const double stop = s.stop();
+    s.play(hiss);
+    CHECK(loudest(s.out, from) < stop + 1);
+}
+TEST("delay: after something impossible it stays silent until it is surely over") {
+    Delayed s;
+    s.play(sig::speech(1000, 0.3));
+    size_t from = s.out.size();
+    s.play(Signal(480, 500.f));
+    s.play(sig::sine(500, 0.3, 90));
+    float most = 0;
+    for (size_t i = from + held(); i < s.out.size(); ++i) most = std::max(most, std::fabs(s.out[i]));
+    CHECK(most == 0);
+    s.play(sig::sine(500, 0.3, 200));
+    from = s.out.size() - sig::ms(100);
+    CHECK(loudest(s.out, from) > -20);
+}
+TEST("delay: broken samples are silence") {
+    Delayed s;
+    Signal in = sig::speech(500, 0.3);
+    in[5000] = NAN;
+    in[9000] = INFINITY;
+    s.play(in);
+    CHECK(s.refused == 2);
+    for (float x : s.out) CHECK(std::isfinite(x) && std::fabs(x) <= 1);
+}
+TEST("delay: carries on with what is known about the app") {
+    Sim normal(Profile::Voice);
+    normal.play(sig::speech(20000, 0.08));
+    LookAhead ahead(normal.d, sig::kRate);
+    CHECK(ahead.detector().threshold() == normal.d.threshold());
+    CHECK(ahead.detector().threshold() < Delayed().stop() - 1);
+}
+TEST("delay: an app that stops in the middle of a blast is let go") {
+    Delayed s;
+    s.play(sig::speech(2000, 0.3) + sig::blast(1000));
+    CHECK(s.ahead.detector().active());
+    for (int i = 0; i < 60; ++i) s.ahead.idle(s.now += 10);
+    CHECK(s.ahead.detector().gain() == 1.0);
+    const auto caught = s.ahead.detector().takeCatch();
+    CHECK(caught && caught->muted);
+}
+
 // ---------------------------------------------------------------- journal
 static const char* kId = "{0.0.0.00000000}.{6eda985b}|\\Device\\HarddiskVolume2\\Apps\\Discord.exe%b{0000}";
 
@@ -797,6 +1019,7 @@ TEST("app: settings survive a round trip") {
     s.enabled = false;
     s.sensitivity = Sensitivity::Strict;
     s.duckPercent = 2.5;
+    s.delay = true;
     s.modes[L"discord.exe"] = Mode::Voice;
     s.modes[L"\u6e38\u620f=1.exe"] = Mode::Off;
     CHECK(parseSettings(serializeSettings(s)) == s);
@@ -808,6 +1031,34 @@ TEST("app: a missing or damaged settings file keeps protection on") {
     CHECK_NEAR(s.duckPercent, 5, 1e-9);
     CHECK(s.sensitivity == Sensitivity::Strict);
     CHECK(s.modes.empty());
+}
+TEST("app: delay mode is off unless the settings file clearly asks for it") {
+    CHECK(!EngineSettings{}.delay);
+    for (const char* text : {"", "delay = 0", "delay =", "delay = yes", "delay = 10", "delay", "Delay = 1", "enabled = 1\nduck = 5\n"})
+        CHECK(!parseSettings(text).delay);
+    CHECK(parseSettings("delay = 1").delay);
+    CHECK(serializeSettings({}).find("delay") == std::string::npos);
+}
+TEST("app: delay mode is switched off after a crash, and nothing else is") {
+    EngineSettings s;
+    s.delay = true;
+    s.sensitivity = Sensitivity::Strict;
+    CHECK(settingsAfterRestart(s, 0) == s);
+    const auto after = settingsAfterRestart(s, 1);
+    CHECK(!after.delay && after.sensitivity == Sensitivity::Strict && after.enabled);
+    CHECK(afterExit(kFrozen, 5000, 0, false) == AfterExit::Restart);  // a frozen app counts as one
+}
+TEST("app: the words next to an app") {
+    AppView row;
+    CHECK(rowNote(row, 5, 0) == L"");
+    CHECK(rowNote(row, 5, 3) == L"Caught 3");
+    row.delayed = true;
+    CHECK(rowNote(row, 5, 0) == L"Delayed");
+    CHECK(rowNote(row, 5, 3) == L"Delayed, caught 3");
+    row.state = State::Ducked;
+    CHECK(rowNote(row, 2.5, 3) == L"Held at 2.5 %");
+    row.state = State::Muted;
+    CHECK(rowNote(row, 5, 3) == L"Silenced");
 }
 TEST("app: automatic modes are not written to the settings file") {
     EngineSettings s;
@@ -843,6 +1094,9 @@ TEST("app: processes of one program share a row and playing programs come first"
     CHECK_NEAR(rows[0].levelDb, -5, 1e-9);
     CHECK_NEAR(rows[0].thresholdDb, -14, 1e-9);
     CHECK(rows[1].exe == L"a.exe");
+    CHECK(!rows[0].delayed);
+    quiet.delayed = true;  // one of its processes is enough
+    CHECK(groupByProgram({idle, quiet, loud})[0].delayed);
 }
 TEST("app: the level bar runs from quiet to full scale") {
     CHECK_NEAR(meterPosition(-200), 0, 1e-9);

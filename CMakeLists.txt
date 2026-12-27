@@ -18,11 +18,13 @@ add_compile_options(/W4 /WX /permissive- /utf-8 /EHsc /guard:cf $<$<CONFIG:Relea
 add_link_options(/guard:cf /CETCOMPAT $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
 add_library(ae_core STATIC
-  src/core/levels.cpp src/core/policy.cpp src/core/detector.cpp src/core/journal.cpp)
+  src/core/levels.cpp src/core/policy.cpp src/core/detector.cpp src/core/journal.cpp
+  src/core/lookahead.cpp)
 target_include_directories(ae_core PUBLIC src)
 
 add_library(ae_engine STATIC
-  src/engine/audio_engine.cpp src/engine/journal_store.cpp src/engine/file.cpp src/engine/settings.cpp)
+  src/engine/audio_engine.cpp src/engine/journal_store.cpp src/engine/file.cpp src/engine/settings.cpp
+  src/engine/relay.cpp)
 target_link_libraries(ae_engine PUBLIC ae_core ole32 avrt mmdevapi)
 
 add_library(ae_logic STATIC src/app/logic.cpp)
@@ -49,6 +51,6 @@ target_link_libraries(e2e PRIVATE ae_engine advapi32 user32 winmm)
 enable_testing()
 add_executable(unit tests/unit.cpp)
 target_link_libraries(unit PRIVATE ae_logic)
-foreach(group levels policy detector journal app)
+foreach(group levels policy detector delay journal app)
   add_test(NAME ${group} COMMAND unit ${group})
 endforeach()

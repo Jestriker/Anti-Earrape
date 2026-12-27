@@ -22,7 +22,7 @@ constexpr UINT_PTR kIconTimer = 1, kPauseTimer = 2, kRetryTimer = 3, kGuardTimer
 constexpr wchar_t kWebsite[] = L"https://github.com/Jestriker/Anti-Earrape";
 
 enum : UINT {
-    kOpen = 1, kProtection, kPauseShort, kPauseLong, kRelaxed, kBalanced, kStrict, kStartup, kRestore, kAbout, kExit,
+    kOpen = 1, kProtection, kPauseShort, kPauseLong, kRelaxed, kBalanced, kStrict, kDelay, kStartup, kRestore, kAbout, kExit,
     kFirstApp = 1000,  // then ten ids per app
 };
 UINT taskbarCreated = 0;
@@ -41,14 +41,16 @@ void allowDarkMenus() {
 }  // namespace
 
 HWND TrayApp::findRunning(const Launch& launch) { return FindWindowW(launch.instanceName().c_str(), nullptr); }
-UINT TrayApp::showMessage() {
-    static const UINT id = RegisterWindowMessageW(L"AntiEarrapeShowPanel");
-    return id;
-}
 
-TrayApp::TrayApp(const Launch& launch) : launch_(launch) {
+TrayApp::TrayApp(const Launch& launch) : launch_(launch), pulse_(launch) {
+    pulse_.setHolding(false);  // a copy that crashed may have left it on
     const auto file = readFile(launch_.settingsPath());
-    if (file) settings_ = parseSettings(*file);
+    if (file) {
+        const EngineSettings saved = parseSettings(*file);
+        settings_ = settingsAfterRestart(saved, launch_.restarts);
+        delayDropped_ = settings_.delay != saved.delay;
+        if (delayDropped_) writeFileAtomic(launch_.settingsPath(), serializeSettings(settings_));
+    }
 
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     const auto name = launch_.instanceName();
@@ -76,6 +78,8 @@ TrayApp::TrayApp(const Launch& launch) : launch_(launch) {
     };
     options.onLowered = [this](bool lowered) { PostMessageW(window_, kLoweredMessage, lowered, 0); };
     options.onSaveFailing = [this](bool failing) { PostMessageW(window_, kSaveMessage, failing, 0); };
+    options.onHolding = [this](bool holding) { pulse_.setHolding(holding); };
+    options.onBeat = [this] { pulse_.beat(); };
     engine_.start(std::move(options), settings_);
 
     if (!file) {  // first start
@@ -97,6 +101,7 @@ TrayApp::TrayApp(const Launch& launch) : launch_(launch) {
         .setProtection = [this](bool on) { setProtection(on); },
         .setMode = [this](const std::wstring& exe, Mode mode) { setMode(exe, mode); },
         .setSensitivity = [this](Sensitivity s) { setSensitivity(s); },
+        .setDelay = [this](bool on) { setDelay(on); },
         .setStartup = [this](bool on) { setStartup(on); },
         .restore = [this] { engine_.restoreAll(); },
         .about = [this] { command(kAbout); },
@@ -160,10 +165,6 @@ LRESULT TrayApp::handle(UINT message, WPARAM w, LPARAM l) {
         if (addIcon()) KillTimer(window_, kRetryTimer);
         return 0;
     }
-    if (message == showMessage()) {
-        openPanel();
-        return 0;
-    }
     switch (message) {
         case kTrayMessage:
             switch (LOWORD(l)) {
@@ -222,7 +223,7 @@ void TrayApp::updateIcon() {
     if (active && !lowered_) SetTimer(window_, kIconTimer, UINT(showActiveUntil_ - now + 20), nullptr);
     else KillTimer(window_, kIconTimer);
 
-    std::wstring tip = L"Anti-Earrape";
+    std::wstring tip = launch_.testing() ? L"Anti-Earrape (test copy)" : L"Anti-Earrape";
     if (!settings_.enabled) tip += L"\nProtection is off";
     else if (paused()) tip += L"\nPaused";
     if (saveFailing_) tip += L"\nCannot save volumes to disk";
@@ -284,6 +285,7 @@ void TrayApp::showMenu(POINT at) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(apps), L"Apps");
     AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(sensitivity), L"Sensitivity");
+    AppendMenuW(menu, check(settings_.delay), kDelay, L"Delay voice chat (beta)");
     AppendMenuW(menu, check(startup_), kStartup, L"Start with Windows");
     AppendMenuW(menu, MF_STRING, kRestore, L"Restore all volumes now");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -312,6 +314,7 @@ void TrayApp::command(UINT id) {
         case kRelaxed:
         case kBalanced:
         case kStrict: setSensitivity(Sensitivity(id - kRelaxed)); break;
+        case kDelay: setDelay(!settings_.delay); break;
         case kStartup: setStartup(!startup_); break;
         case kRestore: engine_.restoreAll(); break;
         case kAbout: ShellExecuteW(nullptr, L"open", kWebsite, nullptr, nullptr, SW_SHOWNORMAL); break;
@@ -353,6 +356,12 @@ void TrayApp::setSensitivity(Sensitivity s) {
     applySettings();
 }
 
+void TrayApp::setDelay(bool on) {
+    settings_.delay = on;
+    delayDropped_ = false;
+    applySettings();
+}
+
 void TrayApp::setStartup(bool on) {
     setStartsWithWindows(on);
     startup_ = startsWithWindows();
@@ -383,6 +392,8 @@ PanelModel TrayApp::model() {
     m.rows = rows();
     m.sensitivity = settings_.sensitivity;
     m.duckPercent = settings_.duckPercent;
+    m.delay = settings_.delay;
+    m.delayDropped = delayDropped_;
     m.startsWithWindows = startup_;
     m.catches = catches_;
     m.status.enabled = settings_.enabled;

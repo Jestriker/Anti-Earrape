@@ -6,6 +6,8 @@
 // to this program's own player process: no other app's volume is ever touched.
 //
 // Usage: e2e [scenario...]   (needs an active output device; not run in CI)
+// It plays on an output that is not the default one, if there is one. Set
+// AE_TEST_OUTPUT to a part of an output's name to pick it yourself.
 #include <audioclient.h>
 #include <audiopolicy.h>
 #include <avrt.h>
@@ -26,7 +28,9 @@
 
 #include "core/levels.h"
 #include "engine/audio_engine.h"
+#include "engine/file.h"
 #include "engine/journal_store.h"
+#include "engine/relay.h"
 #include "engine/win.h"
 #include "signals.h"
 
@@ -50,6 +54,7 @@ struct Shared {
     volatile LONG sound;
     volatile LONG offset;  // start the next sound this many samples into a buffer
     volatile LONG started;
+    volatile double changedAt;  // when the last change of sound reaches the mixer
 };
 
 struct Mapping {
@@ -62,8 +67,18 @@ struct Mapping {
     ~Mapping() { UnmapViewOfFile(shared); }
 };
 
+std::wstring nameOf(IMMDevice* device) {
+    constexpr PROPERTYKEY kFriendlyName = {{0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+    ComPtr<IPropertyStore> store;
+    PROPVARIANT v{};
+    if (FAILED(device->OpenPropertyStore(STGM_READ, &store)) || FAILED(store->GetValue(kFriendlyName, &v)) || v.vt != VT_LPWSTR) return {};
+    return takeString(v.pwszVal);
+}
+
 // An output nobody is listening to, if there is one.
 ComPtr<IMMDevice> testDevice() {
+    wchar_t wanted[200] = {};
+    GetEnvironmentVariableW(L"AE_TEST_OUTPUT", wanted, 200);
     ComPtr<IMMDeviceEnumerator> e;
     MUST(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&e)));
     ComPtr<IMMDevice> fallback, device;
@@ -77,9 +92,14 @@ ComPtr<IMMDevice> testDevice() {
     all->GetCount(&n);
     for (UINT i = 0; i < n; ++i) {
         all->Item(i, &device);
+        if (*wanted) {
+            if (nameOf(device.Get()).find(wanted) != std::wstring::npos) return device;
+            continue;
+        }
         device->GetId(&raw);
         if (takeString(raw) != usual) return device;
     }
+    if (*wanted) { std::puts("no output with the name in AE_TEST_OUTPUT"); std::exit(3); }
     return fallback;
 }
 
@@ -103,6 +123,14 @@ int player(const std::wstring& name) {
     MUST(client->GetService(IID_PPV_ARGS(&render)));
     UINT32 size = 0;
     client->GetBufferSize(&size);
+    ComPtr<IAudioClient> twin;  // a second entry in the mixer, always silent
+    if (name.find(L"twin") != std::wstring::npos) {
+        const GUID session = {0x5f0f3c52, 0x7d0b, 0x4c56, {0x9a, 0x51, 0x0e, 0x2b, 0x6d, 0x14, 0x88, 0x03}};
+        MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(twin.GetAddressOf())));
+        MUST(twin->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                              200000, 0, &f, &session));
+        twin->Start();
+    }
     DWORD task = 0;
     AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
     client->Start();
@@ -120,7 +148,7 @@ int player(const std::wstring& name) {
         const UINT32 change = next != current ? UINT32(map.shared->offset) % n : n;
         auto* out = reinterpret_cast<float*>(data);
         for (UINT32 i = 0; i < n; ++i) {
-            if (i == change && next != Quit) { current = next; at = 0; }
+            if (i == change && next != Quit) { current = next; at = 0; map.shared->changedAt = nowMs() + (pad + i) * 1000.0 / sig::kRate; }
             const auto& s = sounds[current];
             out[2 * i] = out[2 * i + 1] = kScale * s[at++ % s.size()];
         }
@@ -186,18 +214,27 @@ struct App {
     std::unique_ptr<Process> process;
     ComPtr<IAudioSessionManager2> manager;
     ComPtr<ISimpleAudioVolume> volume;
+    std::wstring program;
 
-    explicit App(std::wstring n, std::wstring r = L"player ") : name(std::move(n)), role(std::move(r)), map(name) { open(); }
+    explicit App(std::wstring n, std::wstring r = L"player ", std::wstring p = self())
+        : name(std::move(n)), role(std::move(r)), map(name), program(std::move(p)) { open(); }
     ~App() { if (volume) volume->SetMasterVolume(1, nullptr); }
     void open() {
         map.shared->sound = Speech;
         map.shared->started = 0;
-        process = std::make_unique<Process>(role + name);
+        process = std::make_unique<Process>(role + name, program);
         for (int i = 0; i < 300 && !map.shared->started; ++i) Sleep(10);
         for (int i = 0; i < 100 && !find(); ++i) Sleep(20);
         if (!volume) { std::puts("the player has no audio session"); std::exit(5); }
     }
     bool find() {
+        const auto all = volumes();
+        if (!all.empty()) volume = all.front();
+        return !all.empty();
+    }
+    // One for each entry of the app in the mixer.
+    std::vector<ComPtr<ISimpleAudioVolume>> volumes() {
+        std::vector<ComPtr<ISimpleAudioVolume>> all;
         manager.Reset();
         MUST(testDevice()->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(manager.GetAddressOf())));
         ComPtr<IAudioSessionEnumerator> list;
@@ -211,9 +248,10 @@ struct App {
             list->GetSession(i, &c);
             c.As(&c2);
             c2->GetProcessId(&pid);
-            if (pid == process->pid) return SUCCEEDED(c.As(&volume));
+            ComPtr<ISimpleAudioVolume> v;
+            if (pid == process->pid && SUCCEEDED(c.As(&v))) all.push_back(v);
         }
-        return false;
+        return all;
     }
     void close() {
         volume.Reset();
@@ -234,6 +272,7 @@ struct Recorder {
     ComPtr<IAudioCaptureClient> capture;
     WAVEFORMATEX* f = nullptr;
     std::vector<float> samples;
+    double startedAt = 0;  // when the first of them was mixed
     Recorder() {
         MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
         MUST(client->GetMixFormat(&f));
@@ -246,11 +285,21 @@ struct Recorder {
         while (SUCCEEDED(capture->GetNextPacketSize(&n)) && n) {
             BYTE* data = nullptr;
             DWORD flags = 0;
-            if (FAILED(capture->GetBuffer(&data, &n, &flags, nullptr, nullptr))) return;
+            UINT64 ticks = 0;
+            if (FAILED(capture->GetBuffer(&data, &n, &flags, nullptr, &ticks))) return;
+            if (keep && samples.empty()) startedAt = double(ticks) / 10000;
             for (UINT32 i = 0; keep && i < n; ++i)
                 samples.push_back(flags & AUDCLNT_BUFFERFLAGS_SILENT ? 0.f : reinterpret_cast<float*>(data)[size_t(i) * f->nChannels] / kScale);
             capture->ReleaseBuffer(n);
         }
+    }
+    void record(double ms) {
+        for (const double end = nowMs() + ms; nowMs() < end; Sleep(5)) read();
+    }
+    float peak() const {
+        float most = 0;
+        for (const float x : samples) most = std::max(most, std::fabs(x));
+        return most;
     }
     // Time at (nearly) full blast level. Speech peaks at 0.35 * 0.8.
     double loudMs(float limit = 0.55f) const {
@@ -271,6 +320,11 @@ EngineSettings as(Mode mode) {
     return s;
 }
 EngineSettings voice() { return as(Mode::Voice); }
+EngineSettings delayed() {
+    auto s = voice();
+    s.delay = true;
+    return s;
+}
 std::wstring tempJournal(const wchar_t* scenario) {
     const auto dir = std::filesystem::temp_directory_path() / (L"ae-e2e-" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(dir);
@@ -282,6 +336,7 @@ bool near_(float a, float b) { return std::fabs(a - b) < 0.002f; }
 auto isUser = [](float v) { return near_(v, kUserVolume); };
 auto isLow = [](float v) { return v < 0.05f; };
 auto isMuted = [](float v) { return v < 0.0001f; };
+auto isHeld = [](float v) { return v > 0 && v < 0.00002f; };  // by delay mode
 
 // ---------------------------------------------------------------- scenarios
 // Windows mixes in 10 ms passes and a new volume applies from the next pass. The
@@ -362,8 +417,17 @@ void company(const wchar_t* title, const wchar_t* role, bool taps, Sound otherSo
     std::atomic<int> catches{0};
     o.onCatch = [&](const CatchEvent&) { ++catches; };
     engine.start(o, voice());
+    const bool isRecorder = std::wstring(role).starts_with(L"recorder");
+    if (isRecorder) {
+        // It leaves the list once it is recognised. How long that takes depends
+        // on how much there was to compare: pauses do not count.
+        const double startedAt = nowMs();
+        while (engine.view().size() != 2 && nowMs() - startedAt < 2000) Sleep(10);
+        while (engine.view().size() != 1 && nowMs() - startedAt < 15000) Sleep(10);
+        EXPECT(engine.view().size() == 1, "the recorder is recognised (after %.1f s)", (nowMs() - startedAt) / 1000);
+    }
     Sleep(3500);
-    int missed = 0, touched = 0;
+    int missed = 0, touched = 0, forgotten = 0;
     double worst = 0, slowest = 0;
     constexpr int kRounds = 8;
     std::mt19937 rng(11);
@@ -386,7 +450,9 @@ void company(const wchar_t* title, const wchar_t* role, bool taps, Sound otherSo
         app.play(Speech);
         app.waitFor(isUser, 3000);
         Sleep(350);
+        forgotten += isRecorder && engine.view().size() != 1;
     }
+    EXPECT(forgotten == 0, "the recorder stays recognised (forgotten %d times)", forgotten);
     EXPECT(missed == 0, "every blast was lowered (%d missed)", missed);
     // Includes the player's own buffer, about 30 ms.
     EXPECT(slowest < 70, "no blast had to wait for a slower check (%.0f ms after asking for it)", slowest);
@@ -479,13 +545,13 @@ void restart() {
     EXPECT(app.waitFor(isUser, 500), "an app that closed during a blast comes back at its old volume (%.3f)", app.level());
 }
 
-int engineProcess(DWORD pid, const std::wstring& journal) {
+int engineProcess(DWORD pid, const std::wstring& journal, bool delay) {
     AudioEngine engine;
     EngineOptions o;
     o.journalPath = journal;
     o.onlyPids = {pid};
     o.calibrationDb = kCalibrationDb;
-    engine.start(o, voice());
+    engine.start(o, delay ? delayed() : voice());
     Sleep(INFINITE);
     return 0;
 }
@@ -640,6 +706,63 @@ void program() {
     std::filesystem::remove_all(data, ignored);
 }
 
+void suspend(DWORD pid) {
+    using Suspend = LONG(NTAPI*)(HANDLE);
+    const auto call = reinterpret_cast<Suspend>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSuspendProcess")));
+    Handle process(OpenProcess(PROCESS_SUSPEND_RESUME, FALSE, pid));
+    call(process.get());
+}
+
+// Only one copy runs, and it is the one started last.
+void single() {
+    const std::wstring exe = (std::filesystem::path(self()).parent_path() / L"Anti-Earrape.exe").wstring();
+    if (!std::filesystem::exists(exe)) { std::puts("  skipped: Anti-Earrape.exe is not built"); return; }
+    App app(L"ae_e2e_single");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const auto data = std::filesystem::path(tempJournal(L"single")).parent_path() / L"single";
+    std::filesystem::remove_all(data);
+    const std::wstring start = L"--startup --data \"" + data.wstring() + L"\" --only " + std::to_wstring(app.process->pid) + L" --calibrate 60";
+    const auto runs = [](const Process& p) { return WaitForSingleObject(p.handle.get(), 0) == WAIT_TIMEOUT; };
+    const auto endsWithin = [](const Process& p, DWORD ms) { return WaitForSingleObject(p.handle.get(), ms) == WAIT_OBJECT_0; };
+    {
+        Process first(start, exe);
+        Sleep(1200);
+        app.play(Blast);
+        EXPECT(app.waitFor(isLow, 400), "the first copy lowers a blast (%.4f)", app.level());
+        std::vector<Handle> guards;
+        for (const DWORD guard : childrenOf(first.pid)) guards.emplace_back(OpenProcess(SYNCHRONIZE, FALSE, guard));
+        app.play(Speech);
+        const double t0 = nowMs();
+        Process second(start, exe);
+        const bool closed = endsWithin(first, 3000);
+        const double ms = nowMs() - t0;
+        DWORD code = 1;
+        GetExitCodeProcess(first.handle.get(), &code);
+        EXPECT(closed && code == 0, "a second copy closes the first properly (after %.0f ms, code %lu)", ms, code);
+        EXPECT(app.waitFor(isUser, 500), "which gives the volume back (%.3f)", app.level());
+        EXPECT(guards.size() == 1 && WaitForSingleObject(guards[0].get(), 1000) == WAIT_OBJECT_0, "and takes its guard with it");
+        Sleep(800);
+        EXPECT(runs(second) && childrenOf(second.pid).size() == 1, "the second one stays, with a guard of its own");
+        app.play(Blast);
+        EXPECT(app.waitFor(isLow, 400), "and protects (%.4f)", app.level());
+
+        suspend(second.pid);
+        app.play(Speech);
+        Process third(start, exe);
+        EXPECT(endsWithin(second, 9000), "a frozen copy is ended by the next one");
+        EXPECT(app.waitFor(isUser, 2000), "and the volume is given back (%.3f)", app.level());
+        Sleep(800);
+        EXPECT(runs(third) && childrenOf(third.pid).size() == 1, "which stays");
+
+        Process fourth(start, exe), fifth(start, exe);  // at the same moment
+        Sleep(4000);
+        EXPECT(!runs(third) && runs(fourth) + runs(fifth) == 1, "of two started at once, one stays (%d, %d)", runs(fourth), runs(fifth));
+    }
+    Sleep(300);
+    std::error_code ignored;
+    std::filesystem::remove_all(data, ignored);
+}
+
 void cost() {
     App app(L"ae_e2e_cost");
     app.volume->SetMasterVolume(kUserVolume, nullptr);
@@ -684,7 +807,7 @@ void deaf() {
     AudioEngine engine;
     auto o = options(app, tempJournal(L"deaf"));
     o.onlyPids.push_back(other.process->pid);
-    o.deafPid = app.process->pid;
+    o.deafPid = std::make_shared<std::atomic<unsigned long>>(app.process->pid);
     engine.start(o, voice());
     Sleep(2500);
     EXPECT(isUser(app.level()), "normal speech is left alone (volume %.3f)", app.level());
@@ -724,12 +847,518 @@ void music() {
     EXPECT(app.waitFor(isUser, 8000), "the volume comes back (%.3f)", app.level());
 }
 
+// ---------------------------------------------------------------- delay mode
+AppView viewOf(const AudioEngine& engine, const wchar_t* exe = L"e2e.exe") {
+    for (auto& v : engine.view())
+        if (v.exe == exe) return v;
+    return {};
+}
+bool reaches(const std::atomic<int>& count, int wanted, double timeoutMs) {
+    const double end = nowMs() + timeoutMs;
+    while (count < wanted && nowMs() < end) Sleep(5);
+    return count >= wanted;
+}
+
+// How long after leaving the app a sound reaches the output, on average.
+double lateness(const App& app, int rounds) {
+    std::mt19937 rng(3);
+    double sum = 0;
+    for (int i = 0; i < rounds; ++i) {
+        app.play(Quiet);
+        Sleep(150);
+        Recorder rec;
+        Sleep(20);
+        rec.read(false);
+        app.play(Hum, LONG(rng() % 480));
+        rec.record(150);
+        size_t first = 0;
+        while (first < rec.samples.size() && std::fabs(rec.samples[first]) < 0.02f) ++first;
+        sum += rec.startedAt + 1000.0 * double(first) / rec.f->nSamplesPerSec - app.map.shared->changedAt;
+    }
+    app.play(Speech);
+    return sum / rounds;
+}
+
+// The player repeats three seconds of speech, so a recording must repeat too.
+// Returns how far below the sound the differences are, in dB.
+double unevenness(const Recorder& rec) {
+    const size_t period = size_t(rec.f->nSamplesPerSec) * 3;
+    double sound = 0, difference = 0;
+    for (size_t i = period; i < rec.samples.size(); ++i) {
+        const double d = double(rec.samples[i]) - rec.samples[i - period];
+        sound += double(rec.samples[i]) * rec.samples[i];
+        difference += d * d;
+    }
+    return powerToDb(difference / std::max(sound, 1e-12));
+}
+
+void delay() {
+    App app(L"ae_e2e_delay");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    AudioEngine engine;
+    auto o = options(app, tempJournal(L"delay"));
+    std::atomic<int> catches{0}, holds{0}, beats{0};
+    o.onCatch = [&](const CatchEvent&) { ++catches; };
+    o.onHolding = [&](bool on) { holds += on ? 1 : 100; };
+    o.onBeat = [&] { ++beats; };
+    engine.start(o, voice());
+    Sleep(1500);
+    EXPECT(isUser(app.level()) && !viewOf(engine).delayed && holds == 0, "off unless asked for (volume %.3f)", app.level());
+    const double before = lateness(app, 8);
+    engine.apply(delayed());
+    EXPECT(app.waitFor(isHeld, 3000), "switched on: the app is held at a whisper (volume %.7f)", app.level());
+    Sleep(700);
+    EXPECT(viewOf(engine).delayed && holds == 1, "and is shown as delayed");
+    const double after = lateness(app, 8);
+    EXPECT(after - before > 20 && after - before < 75, "its sound comes %.1f ms later (%.1f instead of %.1f)", after - before, after, before);
+    {
+        Sleep(300);
+        Recorder rec;
+        rec.record(6500);
+        EXPECT(std::fabs(rec.peak() - 0.35f * kUserVolume) < 0.01f, "as loud as the user has it (peak %.3f, should be %.3f)", rec.peak(), 0.35f * kUserVolume);
+        EXPECT(unevenness(rec) < -40, "without breaks (repeats itself to %.0f dB)", unevenness(rec));
+    }
+    std::mt19937 rng(7);
+    constexpr int kRounds = 12;
+    double worst = 0, most = 0, slowest = 0;
+    int moved = 0;
+    for (int i = 0; i < kRounds; ++i) {
+        Recorder rec;
+        Sleep(30);
+        rec.read(false);
+        app.play(Blast, LONG(rng() % 480));
+        rec.record(250);
+        moved += !isHeld(app.level());
+        worst = std::max(worst, rec.loudMs());
+        most = std::max(most, double(rec.peak()));
+        app.play(Speech);
+        const double t0 = nowMs();
+        reaches(catches, i + 1, 4000);  // reported once it is let go
+        slowest = std::max(slowest, nowMs() - t0);
+        Sleep(400);
+    }
+    EXPECT(worst == 0 && most < 0.35 * kUserVolume + 0.03, "nothing of %d blasts gets through (%.1f ms, loudest sample %.2f, talking %.2f)", kRounds, worst, most, 0.35 * kUserVolume);
+    EXPECT(moved == 0, "the app's own volume was not touched for it (%d)", moved);
+    EXPECT(catches == kRounds, "and each was reported once (%d)", catches.load());
+    std::printf("  back to normal at most %.0f ms after a blast\n", slowest);
+    {
+        Recorder rec;
+        rec.record(3100);
+        EXPECT(std::fabs(rec.peak() - 0.35f * kUserVolume) < 0.01f, "talking is as loud as before afterwards (peak %.3f)", rec.peak());
+    }
+    EXPECT(beats > 20, "the guard kept hearing from us (%d times)", beats.load());
+
+    // An app that is turned down still blasts, compared to what one is used to.
+    constexpr float kLow = 0.15f;
+    app.volume->SetMasterVolume(kLow, nullptr);
+    Sleep(1000);
+    EXPECT(app.waitFor(isHeld, 5000) && app.level() < kLow * 0.00002f, "with the app at %.0f %% it is held too (%.8f)", kLow * 100, app.level());
+    Sleep(1500);
+    most = 0;
+    catches = 0;
+    for (int i = 0; i < 4; ++i) {
+        Recorder rec;
+        Sleep(30);
+        rec.read(false);
+        app.play(Blast, LONG(rng() % 480));
+        rec.record(250);
+        most = std::max(most, double(rec.peak()));
+        app.play(Speech);
+        reaches(catches, i + 1, 4000);
+        Sleep(400);
+    }
+    EXPECT(catches == 4 && most < 0.35 * kLow + 0.01, "and its blasts are cut as well (%d of 4, loudest sample %.3f of %.3f)", catches.load(), most, kLow);
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    app.waitFor(isUser, 300);
+    engine.stop();
+    EXPECT(isUser(app.level()) && holds / 100 == holds % 100, "quitting gives the volume back (%.3f)", app.level());
+}
+
+void delayUser() {
+    App app(L"ae_e2e_delayuser");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    AudioEngine engine;
+    engine.start(options(app, tempJournal(L"delayuser")), delayed());
+    EXPECT(app.waitFor(isHeld, 4000), "held (volume %.7f)", app.level());
+    Sleep(500);
+    {
+        Recorder rec;
+        rec.record(200);
+        for (const float v : {0.05f, 0.2f, 0.5f, 0.4f, 0.3f}) {  // dragging the slider
+            app.volume->SetMasterVolume(v, nullptr);
+            rec.record(60);
+        }
+        rec.record(1000);
+        EXPECT(near_(app.level(), 0.3f), "a slider the user moves stays where it is (%.3f)", app.level());
+        EXPECT(rec.peak() < 0.35f * kUserVolume + 0.02f, "and nothing loud comes out while it moves (peak %.3f)", rec.peak());
+    }
+    EXPECT(app.waitFor(isHeld, 4000), "held again a moment later (%.7f)", app.level());
+    Sleep(400);
+    {
+        Recorder rec;
+        rec.record(3100);
+        EXPECT(std::fabs(rec.peak() - 0.35f * 0.3f) < 0.005f, "at the new volume (peak %.3f, should be %.3f)", rec.peak(), 0.35f * 0.3f);
+    }
+    app.volume->SetMasterVolume(0, nullptr);
+    Sleep(3500);
+    EXPECT(app.level() == 0, "turned all the way down it stays down (%.7f)", app.level());
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    EXPECT(app.waitFor(isHeld, 5000), "and is held again once it is turned up (%.7f)", app.level());
+    app.volume->SetMute(TRUE, nullptr);
+    Sleep(300);
+    {
+        Recorder rec;
+        rec.record(1500);
+        EXPECT(rec.peak() < 0.0001f && isHeld(app.level()), "muted in the mixer it is silent (peak %.5f)", rec.peak());
+    }
+    app.volume->SetMute(FALSE, nullptr);
+    Sleep(1000);
+    EXPECT(isHeld(app.level()), "and still held afterwards (%.7f)", app.level());
+
+    const auto change = [&](const char* what, const EngineSettings& s) {
+        engine.apply(s);
+        EXPECT(app.waitFor(isUser, 300), "%s: the volume is back (%.3f)", what, app.level());
+        engine.apply(delayed());
+        EXPECT(app.waitFor(isHeld, 5000), "and held again (%.7f)", app.level());
+        Sleep(300);
+    };
+    change("switched off", voice());
+    auto game = delayed();
+    game.modes[L"e2e.exe"] = Mode::Game;
+    change("game mode", game);
+    auto off = delayed();
+    off.enabled = false;
+    change("protection off", off);
+    {
+        Recorder rec;
+        app.play(Blast);
+        rec.record(400);
+        engine.apply(voice());  // switched off in the middle of a blast
+        rec.record(600);
+        EXPECT(rec.loudMs() <= kWorstLeakMs, "switched off during a blast, hardly any of it gets through (%.1f ms)", rec.loudMs());
+        EXPECT(isLow(app.level()), "the app is now turned down itself (%.4f)", app.level());
+        app.play(Speech);
+        EXPECT(app.waitFor(isUser, 3000), "and comes back after it (%.3f)", app.level());
+    }
+    engine.apply(delayed());
+    EXPECT(app.waitFor(isHeld, 5000), "held again (%.7f)", app.level());
+    engine.restoreAll();
+    EXPECT(app.waitFor(isUser, 300), "'restore now' works (%.3f)", app.level());
+    Sleep(4000);
+    EXPECT(isUser(app.level()), "and is left alone after that (%.3f)", app.level());
+}
+
+// Whatever goes wrong with the replay, the app must be heard directly again.
+void delayFaults() {
+    App app(L"ae_e2e_delayfaults");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const std::pair<RelayFault, const char*> faults[] = {
+        {RelayFault::Breaks, "its streams fail"}, {RelayFault::Hangs, "it hangs"}, {RelayFault::Deaf, "it no longer hears the app"}};
+    for (auto& [fault, what] : faults) {
+        AudioEngine engine;
+        auto o = options(app, tempJournal(L"delayfaults"));
+        o.relayFault = std::make_shared<std::atomic<RelayFault>>(RelayFault::None);
+        engine.start(o, delayed());
+        const bool held = app.waitFor(isHeld, 4000);
+        Sleep(1200);
+        const double t0 = nowMs();
+        *o.relayFault = fault;
+        const bool back = app.waitFor(isUser, 3000);
+        const double ms = nowMs() - t0;
+        EXPECT(held && back, "%s: the app is heard again after %.0f ms", what, ms);
+        Sleep(1500);
+        app.play(Blast);
+        EXPECT(app.waitFor(isLow, 200), "and protected the usual way (%.4f)", app.level());
+        app.play(Speech);
+        EXPECT(app.waitFor(isUser, 3000), "(%.3f)", app.level());
+        const double t1 = nowMs();
+        *o.relayFault = RelayFault::None;
+        engine.stop();
+        EXPECT(nowMs() - t1 < 1500, "stopping works (%.0f ms)", nowMs() - t1);
+    }
+}
+
+void delayOdd() {
+    {
+        App app(L"ae_e2e_delayodd_twin");
+        const auto volumes = app.volumes();
+        const auto all = [&](auto test) {
+            return std::all_of(volumes.begin(), volumes.end(), [&](auto& v) { float x = -1; v->GetMasterVolume(&x); return test(x); });
+        };
+        const auto wait = [&](auto test, double ms) {
+            for (const double end = nowMs() + ms; nowMs() < end; Sleep(2)) if (all(test)) return true;
+            return all(test);
+        };
+        const auto set = [&](float x) { for (auto& v : volumes) v->SetMasterVolume(x, nullptr); };
+        set(kUserVolume);
+        AudioEngine engine;
+        engine.start(options(app, tempJournal(L"delayodd")), delayed());
+        EXPECT(volumes.size() == 2 && wait(isHeld, 5000), "an app with two entries in the mixer is held (%zu)", volumes.size());
+        int kept = 0;
+        for (const float x : {0.3f, 0.6f, 0.2f}) {
+            wait(isHeld, 6000);
+            Sleep(300);
+            set(x);
+            Sleep(300);
+            kept += all([&](float now) { return near_(now, x); });
+        }
+        EXPECT(kept == 3, "moving both at once keeps both where the user put them (%d of 3)", kept);
+        engine.stop();
+        EXPECT(all([](float now) { return near_(now, 0.2f); }), "also after quitting");
+        set(1);
+    }
+    App app(L"ae_e2e_delayodd_deaf");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    AudioEngine engine;
+    auto o = options(app, tempJournal(L"delayodd"));
+    o.deafPid = std::make_shared<std::atomic<unsigned long>>(0);
+    engine.start(o, voice());
+    Sleep(1500);
+    *o.deafPid = app.process->pid;  // as when a call starts in a stream that cannot be read
+    Sleep(1500);
+    engine.apply(delayed());
+    int held = 0;
+    for (const double end = nowMs() + 6000; nowMs() < end; Sleep(10)) held += !isUser(app.level());
+    EXPECT(held == 0, "an app whose sound cannot be read is never held (%d times)", held);
+    *o.deafPid = 0;
+    EXPECT(app.waitFor(isHeld, 8000), "but it is as soon as it can (%.7f)", app.level());
+
+    // The least volume at which an app is held is a tenth of a millionth.
+    constexpr float kLeast = 0.01f;
+    app.volume->SetMasterVolume(kLeast, nullptr);
+    Sleep(1000);
+    const bool least = app.waitFor([](float v) { return v < kLeast * 0.00002f; }, 8000);
+    Sleep(500);
+    int let = 0;
+    Recorder rec;
+    for (const double end = nowMs() + 3500; nowMs() < end; rec.record(20)) let += app.level() >= kLeast * 0.00002f;
+    EXPECT(least && let == 0, "at 1 %% it is held and stays held (%.9f)", app.level());
+    EXPECT(std::fabs(rec.peak() - 0.35f * kLeast) < 0.0003f, "and is as loud as it should be (peak %.4f, should be %.4f)", rec.peak(), 0.35f * kLeast);
+
+    // Muted while the switch-over is pending: it still waits for a pause afterwards.
+    engine.apply(voice());
+    app.waitFor(isUser, 300);
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    Sleep(1500);
+    app.play(Hum);  // no pauses in it
+    Sleep(500);
+    engine.apply(delayed());
+    Sleep(1000);
+    app.volume->SetMute(TRUE, nullptr);
+    Sleep(4500);
+    app.volume->SetMute(FALSE, nullptr);
+    const double unmuted = nowMs();
+    EXPECT(app.waitFor(isHeld, 6000) && nowMs() - unmuted > 2000, "after unmuting it waits for a pause again (%.0f ms)", nowMs() - unmuted);
+}
+
+// A game and a clip recorder next to a delayed voice app.
+void delayApps() {
+    const auto game = std::filesystem::temp_directory_path() / L"ae-e2e-game.exe";
+    std::error_code ignored;
+    std::filesystem::copy_file(self(), game, std::filesystem::copy_options::overwrite_existing, ignored);
+    {
+        App app(L"ae_e2e_delayapps");
+        App other(L"ae_e2e_other_delayapps", L"player ", game.wstring());
+        App clips(L"ae_e2e_clips_delayapps", L"recorder ", game.wstring());
+        app.volume->SetMasterVolume(kUserVolume, nullptr);
+        other.volume->SetMasterVolume(1, nullptr);
+        clips.volume->SetMasterVolume(1, nullptr);
+        AudioEngine engine;
+        auto o = options(app, tempJournal(L"delayapps"));
+        o.onlyPids.push_back(other.process->pid);
+        o.onlyPids.push_back(clips.process->pid);
+        std::atomic<int> catches{0}, wrong{0};
+        o.onCatch = [&](const CatchEvent& e) { ++(e.exe == L"e2e.exe" ? catches : wrong); };
+        auto s = delayed();
+        s.modes[L"ae-e2e-game.exe"] = Mode::Game;
+        engine.start(o, s);
+        EXPECT(app.waitFor(isHeld, 4000), "the voice app is held (%.7f)", app.level());
+        Sleep(2500);
+        EXPECT(near_(other.level(), 1) && near_(clips.level(), 1), "the others are not (%.3f, %.3f)", other.level(), clips.level());
+        std::mt19937 rng(5);
+        double worst = 0;
+        int touched = 0;
+        for (int i = 0; i < 6; ++i) {
+            Recorder rec;
+            Sleep(30);
+            rec.read(false);
+            app.play(i % 2 ? Blast : SofterBlast, LONG(rng() % 480));
+            for (const double end = nowMs() + 250; nowMs() < end; Sleep(5)) {
+                rec.read();
+                touched += !near_(other.level(), 1) || !near_(clips.level(), 1);
+            }
+            worst = std::max(worst, rec.loudMs(0.65f));
+            app.play(Speech);
+            reaches(catches, i + 1, 4000);  // or two blasts would count as one
+            Sleep(300);
+        }
+        // Now and then a peak of the game lands on one of what is left of a blast.
+        EXPECT(worst < 0.5 && touched == 0, "its blasts are not heard (%.2f ms), nor blamed on the others (%d times)", worst, touched);
+        EXPECT(catches == 6 && wrong == 0, "and reported once each (%d, %d)", catches.load(), wrong.load());
+        other.play(Blast);
+        EXPECT(other.waitFor(isLow, 200) && isHeld(app.level()) && near_(clips.level(), 1), "a blast in the game lowers the game alone (%.4f)", other.level());
+        other.play(Speech);
+        EXPECT(other.waitFor([](float v) { return near_(v, 1); }, 3000), "which comes back (%.3f)", other.level());
+        // The voice app closes while it is held.
+        app.close();
+        Sleep(500);
+        engine.stop();
+        app.open();
+        std::printf("  Windows gave the restarted app volume %.7f\n", app.level());
+        o.onlyPids = {app.process->pid};
+        engine.start(o, voice());
+        EXPECT(app.waitFor(isUser, 500), "a held app that closed comes back at its old volume (%.3f)", app.level());
+    }
+    std::filesystem::remove(game, ignored);
+}
+
+void delayCrash() {
+    App app(L"ae_e2e_delaycrash");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const auto journal = tempJournal(L"delaycrash");
+    int held = 0, stuck = 0, back = 0;
+    for (int delay : {0, 1, 5, 30, 200}) {
+        Process engine(L"engine " + std::to_wstring(app.process->pid) + L" \"" + journal + L"\" delay");
+        held += app.waitFor(isHeld, 5000);
+        Sleep(delay);
+        engine.kill();
+        stuck += isHeld(app.level());
+        recoverVolumes(journal);
+        back += isUser(app.level());
+        app.volume->SetMasterVolume(kUserVolume, nullptr);
+    }
+    EXPECT(held == 5 && stuck == 5, "killing the engine leaves the app at a whisper (%d of %d)", stuck, held);
+    EXPECT(back == 5, "recovery gives the volume back whenever it was killed (%d of 5)", back);
+    Process engine(L"engine " + std::to_wstring(app.process->pid) + L" \"" + journal + L"\" delay");
+    app.waitFor(isHeld, 5000);
+    engine.kill();
+    app.close();  // both gone, as after a power cut
+    recoverVolumes(journal);
+    app.open();
+    std::printf("  Windows gave the restarted app volume %.7f\n", app.level());
+    recoverVolumes(journal);
+    EXPECT(isUser(app.level()), "an app that was not running during recovery is fixed later (%.3f)", app.level());
+}
+
+// The finished program in delay mode, killed and frozen.
+void delayProgram() {
+    const std::wstring exe = (std::filesystem::path(self()).parent_path() / L"Anti-Earrape.exe").wstring();
+    if (!std::filesystem::exists(exe)) { std::puts("  skipped: Anti-Earrape.exe is not built"); return; }
+    App app(L"ae_e2e_delayprogram");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const auto data = std::filesystem::path(tempJournal(L"delayprogram")).parent_path() / L"delayprogram";
+    std::filesystem::remove_all(data);
+    std::filesystem::create_directories(data);
+    const auto settings = data / L"settings.ini";
+    const auto configure = [&](bool delay) {
+        auto s = delayed();
+        s.delay = delay;
+        writeFileAtomic(settings.wstring(), serializeSettings(s));
+    };
+    const auto isOn = [&] { return parseSettings(readFile(settings.wstring()).value_or("")).delay; };
+    const std::wstring common = L" --data \"" + data.wstring() + L"\" --only " + std::to_wstring(app.process->pid) + L" --calibrate 60";
+    const std::wstring start = L"--startup" + common;
+    const auto quit = [&] {
+        Process q(L"--quit" + common, exe);
+        WaitForSingleObject(q.handle.get(), 6000);
+        DWORD code = 1;
+        GetExitCodeProcess(q.handle.get(), &code);
+        return code == 0;
+    };
+    const auto timeToRestore = [&](double limit) {
+        const double t0 = nowMs();
+        return app.waitFor(isUser, limit) ? nowMs() - t0 : -1;
+    };
+    configure(true);
+    double ms = 0;
+    {
+        Process main(start, exe);
+        EXPECT(app.waitFor(isHeld, 5000), "the program holds the app (%.7f)", app.level());
+        main.kill(1);
+        ms = timeToRestore(3000);
+        EXPECT(ms >= 0, "killed in Task Manager: the guard gives the volume back (%.0f ms)", ms);
+    }
+    {
+        Process main(start, exe);
+        EXPECT(app.waitFor(isHeld, 5000), "held (%.7f)", app.level());
+        Sleep(6000);
+        EXPECT(isHeld(app.level()), "the guard does not step in while all is well (%.7f)", app.level());
+        suspend(main.pid);
+        ms = timeToRestore(8000);
+        EXPECT(ms >= 0, "frozen: the guard ends it and gives the volume back (%.0f ms)", ms);
+        EXPECT(WaitForSingleObject(main.handle.get(), 0) == WAIT_OBJECT_0, "(it is gone)");
+        Sleep(4000);
+        EXPECT(isUser(app.level()) && !isOn(), "it starts again with the delay switched off (%.3f)", app.level());
+        app.play(Blast);
+        EXPECT(app.waitFor(isLow, 400), "and protects the usual way (%.4f)", app.level());
+        app.play(Speech);
+        app.waitFor(isUser, 3000);
+        EXPECT(quit(), "it can be told to quit");
+    }
+    configure(true);
+    {
+        Process main(start, exe);
+        app.waitFor(isHeld, 5000);
+        EXPECT(quit() && isUser(app.level()) && isOn(), "quitting gives the volume back and keeps the switch on (%.3f)", app.level());
+    }
+    {
+        Process main(start, exe);
+        app.waitFor(isHeld, 5000);
+        for (const DWORD guard : childrenOf(main.pid)) {
+            Handle h(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, guard));
+            TerminateProcess(h.get(), 1);
+            WaitForSingleObject(h.get(), 1000);
+        }
+        main.kill(1);
+        Sleep(400);
+        EXPECT(isHeld(app.level()), "program and guard gone at once, as in a power cut: stays at a whisper (%.7f)", app.level());
+        configure(false);
+        Process again(start, exe);
+        ms = timeToRestore(3000);
+        EXPECT(ms >= 0, "until the program starts again (%.0f ms after launch)", ms);
+        quit();
+    }
+    std::error_code ignored;
+    std::filesystem::remove_all(data, ignored);
+}
+
+// A longer talk, also with a busy core, and what delay mode costs.
+void delayLong() {
+    App app(L"ae_e2e_delaylong");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    {
+        Process engine(L"engine " + std::to_wstring(app.process->pid) + L" \"" + tempJournal(L"delaycost") + L"\" delay");
+        app.waitFor(isHeld, 5000);
+        Sleep(6000);  // until the tap it no longer needs is closed
+        ULONG64 a = 0, b = 0;
+        QueryProcessCycleTime(engine.handle.get(), &a);
+        Sleep(5000);
+        QueryProcessCycleTime(engine.handle.get(), &b);
+        std::printf("  %.2f million CPU cycles a second while an app is held\n", double(b - a) / 5e6);
+        engine.kill();
+        recoverVolumes(tempJournal(L"delaycost"));
+        app.volume->SetMasterVolume(kUserVolume, nullptr);
+    }
+    AudioEngine engine;
+    engine.start(options(app, tempJournal(L"delaylong")), delayed());
+    EXPECT(app.waitFor(isHeld, 5000), "held (%.7f)", app.level());
+    Sleep(1000);
+    for (const bool busy : {false, true}) {
+        std::optional<BusyCore> load;
+        if (busy) load.emplace();
+        Recorder rec;
+        rec.record(20000);
+        EXPECT(unevenness(rec) < -40, "20 seconds%s without a break (repeats itself to %.0f dB)", busy ? " on a busy core" : "", unevenness(rec));
+    }
+    EXPECT(isHeld(app.level()), "still held (%.7f)", app.level());
+}
+
 int wmain(int argc, wchar_t** argv) {
     MUST(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const std::wstring first = argc > 1 ? argv[1] : L"";
     if (first == L"player") return player(argv[2]);
     if (first == L"recorder" && argc > 2 && std::wstring(argv[2]).starts_with(L"ae_")) return recorder(argv[2]);
-    if (first == L"engine") return engineProcess(DWORD(_wtoi(argv[2])), argv[3]);
+    if (first == L"engine") return engineProcess(DWORD(_wtoi(argv[2])), argv[3], argc > 4);
     setvbuf(stdout, nullptr, _IONBF, 0);
     timeBeginPeriod(1);
 
@@ -744,7 +1373,9 @@ int wmain(int argc, wchar_t** argv) {
         {L"talk", [] { company(L"talk", L"player ", true); }},
         {L"hum", [] { company(L"hum", L"player ", false, Hum); }},
         {L"deaf", deaf}, {L"music", music},
-        {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"cost", cost}};
+        {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"single", single}, {L"cost", cost},
+        {L"delay", delay}, {L"delayuser", delayUser}, {L"delayfaults", delayFaults}, {L"delayodd", delayOdd}, {L"delayapps", delayApps},
+        {L"delaycrash", delayCrash}, {L"delayprogram", delayProgram}, {L"delaylong", delayLong}};
     int ran = 0;
     for (auto& [name, run] : all) {
         if (argc > 1 && std::none_of(argv + 1, argv + argc, [&](auto a) { return !wcscmp(a, name); })) continue;

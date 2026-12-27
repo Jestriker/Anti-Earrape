@@ -16,6 +16,8 @@
 
 namespace ae {
 
+enum class RelayFault;
+
 struct CatchEvent {
     std::wstring exe, path;
     double durationMs = 0;
@@ -30,6 +32,7 @@ struct AppView {
     bool playing = false;
     double levelDb = -200;      // current loudness before our gain
     double thresholdDb = 0;
+    bool delayed = false;       // heard through a relay
 };
 
 struct EngineOptions {
@@ -37,6 +40,10 @@ struct EngineOptions {
     std::function<void(const CatchEvent&)> onCatch;  // called on the engine thread
     std::function<void(bool lowered)> onLowered;     // any app currently turned down
     std::function<void(bool failing)> onSaveFailing; // the journal cannot be written; on its own thread
+    // Delay mode holds apps at a whisper. If the engine froze then, they would
+    // stay silent, so while one is held it reports in several times a second.
+    std::function<void(bool holding)> onHolding;
+    std::function<void()> onBeat;
 
     // For tests: manage only these processes, and treat their inaudible signal
     // as if it were this much louder.
@@ -44,7 +51,8 @@ struct EngineOptions {
     double calibrationDb = 0;
     bool disableTaps = false;
     bool disableCapture = false;
-    unsigned long deafPid = 0;  // the tap of this process delivers nothing
+    std::shared_ptr<std::atomic<unsigned long>> deafPid;  // the tap of this process delivers nothing
+    std::shared_ptr<std::atomic<RelayFault>> relayFault;  // what goes wrong in delay mode
 };
 
 class AudioEngine {

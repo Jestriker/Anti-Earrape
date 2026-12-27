@@ -18,6 +18,11 @@ AfterExit afterExit(unsigned long exitCode, double ranMs, int restarts, bool shu
     return looping ? AfterExit::Restore : AfterExit::Restart;
 }
 
+EngineSettings settingsAfterRestart(EngineSettings settings, int restarts) {
+    if (restarts > 0) settings.delay = false;
+    return settings;
+}
+
 bool startupApproved(const std::vector<uint8_t>& blob) { return blob.empty() || (blob[0] & 1) == 0; }
 
 std::vector<AppView> groupByProgram(std::vector<AppView> apps) {
@@ -29,14 +34,23 @@ std::vector<AppView> groupByProgram(std::vector<AppView> apps) {
         // Show the process that matters most: a lowered one, then the loudest.
         const bool better = std::tuple(int(app.state != State::Idle), app.playing, app.levelDb) >
                             std::tuple(int(row.state != State::Idle), row.playing, row.levelDb);
-        const bool playing = row.playing || app.playing;
+        const bool playing = row.playing || app.playing, delayed = row.delayed || app.delayed;
         if (better) row = std::move(app);
         row.playing = playing;
+        row.delayed = delayed;
     }
     std::vector<AppView> out;
     for (auto& [exe, row] : rows) out.push_back(std::move(row));
     std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.playing > b.playing; });
     return out;
+}
+
+std::wstring rowNote(const AppView& row, double duckPercent, int caught) {
+    if (row.state == State::Muted) return L"Silenced";
+    if (row.state == State::Ducked) return std::format(L"Held at {:.3g} %", duckPercent);
+    std::wstring note = row.delayed ? L"Delayed" : L"";
+    if (caught > 0) note += std::format(L"{}aught {}", note.empty() ? L"C" : L", c", caught);
+    return note;
 }
 
 double meterPosition(double db) {

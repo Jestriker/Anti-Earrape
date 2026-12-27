@@ -16,7 +16,7 @@ namespace ae {
 
 namespace {
 constexpr wchar_t kClass[] = L"AntiEarrapePanel";
-constexpr float kWidth = 376, kPad = 16, kHeader = 76, kRow = 60, kFooter = 142, kEmpty = 72;
+constexpr float kWidth = 376, kPad = 16, kHeader = 76, kRow = 60, kFooter = 194, kEmpty = 72;
 constexpr int kMaxRows = 6;
 constexpr UINT_PTR kRefreshTimer = 1;
 
@@ -243,6 +243,7 @@ void Panel::press(const Target& t) {
         case Kind::Protection: actions_.setProtection(!(model_.status.enabled && model_.status.pauseLeftMs <= 0)); break;
         case Kind::Mode: return chooseMode(t);
         case Kind::Sensitivity: actions_.setSensitivity(Sensitivity(t.index)); break;
+        case Kind::Delay: actions_.setDelay(!model_.delay); break;
         case Kind::Startup: actions_.setStartup(!model_.startsWithWindows); break;
         case Kind::Restore: actions_.restore(); break;
         case Kind::About: actions_.about(); break;
@@ -382,10 +383,8 @@ void Panel::drawRow(const Theme& theme, const AppView& row, float y) {
     const float x = icon.right() + 12, nameRight = button.x - 10;
     const float nameW = std::min(canvas_->textWidth(name, Font::Strong) + 1, nameRight - x);
     canvas_->text({x, y + 10, nameW, 22}, name, Font::Strong, row.playing ? theme.text : theme.quiet);
-    std::wstring note;
-    if (row.state == State::Muted) note = L"Silenced";
-    else if (held) note = std::format(L"Held at {:.3g} %", model_.duckPercent);
-    else if (const auto n = model_.catches.find(row.exe); n != model_.catches.end()) note = std::format(L"Caught {}", n->second);
+    const auto caught = model_.catches.find(row.exe);
+    const std::wstring note = rowNote(row, model_.duckPercent, caught == model_.catches.end() ? 0 : caught->second);
     if (!note.empty() && nameRight - x - nameW > 50)
         canvas_->text({x + nameW + 8, y + 11, nameRight - x - nameW - 8, 22}, note, Font::Small, held ? theme.loud : theme.quiet);
 
@@ -420,22 +419,31 @@ void Panel::drawFooter(const Theme& theme, float y) {
         add(Kind::Sensitivity, part, {}, i);
     }
 
+    // Delay mode
+    const Rect delay{kWidth - kPad - 44, y + 60, 44, 24};
+    canvas_->text({kPad, y + 52, delay.x - 10 - kPad, 22}, L"Delay voice chat (beta)", Font::Body, theme.text);
+    canvas_->text({kPad, y + 73, delay.x - 10 - kPad, 18},
+                  model_.delayDropped ? L"Switched off, because the app had to restart." : L"Cuts blasts before you hear them. Adds 0.06 s.",
+                  Font::Small, theme.quiet);
+    drawSwitch(theme, delay, model_.delay);
+    add(Kind::Delay, delay);
+
     // Start with Windows
-    canvas_->text({kPad, y + 52, 200, 30}, L"Start with Windows", Font::Body, theme.text);
-    const Rect toggle{kWidth - kPad - 44, y + 55, 44, 24};
+    canvas_->text({kPad, y + 104, 200, 30}, L"Start with Windows", Font::Body, theme.text);
+    const Rect toggle{kWidth - kPad - 44, y + 107, 44, 24};
     drawSwitch(theme, toggle, model_.startsWithWindows);
     add(Kind::Startup, toggle);
 
     // Actions
     const std::wstring restore = L"Restore all volumes now";
-    const Rect button{kPad, y + 96, canvas_->textWidth(restore, Font::Small) + 28, 30};
+    const Rect button{kPad, y + 148, canvas_->textWidth(restore, Font::Small) + 28, 30};
     canvas_->fill(button, hovered(Kind::Restore) ? theme.track : theme.back, 6);
     canvas_->stroke(button, theme.line, 6);
     canvas_->text(button, restore, Font::Small, theme.text, Align::Center);
     add(Kind::Restore, button);
     const std::wstring about = L"About version " AE_VERSION_W;
     const float aboutW = canvas_->textWidth(about, Font::Small);
-    const Rect link{kWidth - kPad - aboutW, y + 96, aboutW, 30};
+    const Rect link{kWidth - kPad - aboutW, y + 148, aboutW, 30};
     canvas_->text(link, about, Font::Small, hovered(Kind::About) ? theme.text : theme.quiet);
     if (hovered(Kind::About)) canvas_->fill({link.x, link.y + 23, link.w, 1}, theme.text);
     add(Kind::About, link);
