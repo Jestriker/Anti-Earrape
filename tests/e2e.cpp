@@ -1346,9 +1346,16 @@ void delayLong() {
     for (const bool busy : {false, true}) {
         std::optional<BusyCore> load;
         if (busy) load.emplace();
-        Recorder rec;
-        rec.record(20000);
-        EXPECT(unevenness(rec) < -40, "20 seconds%s without a break (repeats itself to %.0f dB)", busy ? " on a busy core" : "", unevenness(rec));
+        // A stall longer than the queue costs one short break, then the queue is
+        // longer. So on a busy core one is allowed, but not one after the other.
+        double db = 0;
+        for (int tries = busy ? 2 : 1; tries > 0 && db >= -40; --tries) {
+            Recorder rec;
+            rec.record(20000);
+            db = unevenness(rec);
+            if (db >= -40 && tries > 1) std::printf("  a stall broke the sound (repeats itself to %.0f dB), once more\n", db);
+        }
+        EXPECT(db < -40, "20 seconds%s without a break (repeats itself to %.0f dB)", busy ? " on a busy core" : "", db);
     }
     EXPECT(isHeld(app.level()), "still held (%.7f)", app.level());
 }

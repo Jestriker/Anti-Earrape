@@ -22,4 +22,4 @@ body:
     id: version
     attributes:
       label: Anti-Earrape and Windows version
-      placeholder: 1.0.0, Windows 11 24H2
+      placeholder: 1.1.0, Windows 11 24H2

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AntiEarrape VERSION 1.0.0 LANGUAGES CXX RC)
+project(AntiEarrape VERSION 1.1.0 LANGUAGES CXX RC)
 
 if(NOT MSVC)
   message(FATAL_ERROR "Build with MSVC (Visual Studio 2022 or its Build Tools).")

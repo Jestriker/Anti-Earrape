@@ -90,6 +90,8 @@ Reading at -100 dB makes a wrong volume dangerous: a session that is not held wh
 
 A process that freezes is worse here than elsewhere, because the held app would stay silent. While an app is held, the engine reports to the guard four times a second. If nothing comes for five seconds, the guard ends the program, restores the volumes and starts it again. After any restart by the guard, delay mode is switched off and stays off until the user turns it on.
 
+The relay keeps 10 ms of sound queued. If Windows or the relay stalls for longer, the sound skips for 10 ms once, and the queue is that much longer from then on. In 16 rounds of nine seconds on a busy core with other work going on, this happened twice. A longer queue from the start would add its length to the delay for everyone, and one of the two stalls (23 ms) would have emptied that too.
+
 Switching over loses about 150 ms of sound, so it waits up to three seconds for a pause between words, and an app stays held until it has been quiet for a minute.
 
 ### Never leave an app turned down

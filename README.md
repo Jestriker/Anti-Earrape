@@ -69,11 +69,14 @@ Normally the first hundredth of a second of a blast still reaches you, because W
 
 In a normal call you are unlikely to notice it, but it adds to whatever delay your voice app already has. Only apps in Voice mode are delayed. Games, browsers and music are not.
 
+It takes over a few seconds after an app starts playing, in a pause between words if there is one, and skips about 0.15 seconds of sound as it does. The panel then says "Delayed" next to the app. Until then, and for an app that cannot be delayed, such as one that plays on two outputs at once, the normal protection works.
+
 To do this, Anti-Earrape turns the app down until it cannot be heard and plays its sound itself. That has a few side effects:
 
 - The Windows volume mixer shows the app at 0 %. Moving its slider there still works: the app takes the new volume, and a moment later the mixer shows 0 % again.
 - Programs that record or stream one app at a time, such as OBS with application capture, get silence from it.
 - If you share your whole screen with sound on Discord, the people in the call may hear themselves. Turn the delay off before you do.
+- If your PC is so busy that Windows' sound stalls for more than about a hundredth of a second, you may hear a short skip.
 - Some voice apps can turn other programs down while someone talks. Discord calls this Attenuation. Set it to 0, or it may turn down the voices too.
 
 If Anti-Earrape is killed or crashes in this mode, the volume is back as fast as always. If it freezes, the sleeping copy ends it after about five seconds. After a crash or a freeze it starts again with the delay off.
