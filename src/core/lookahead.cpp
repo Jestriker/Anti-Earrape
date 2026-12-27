@@ -42,9 +42,10 @@ bool LookAhead::process(double now, float* stereo, size_t frames) {
     limit_ = std::min(1.0, limit_ * dbToAmp(kLimitRecoverDb));
     if (const double over = db - detector_.threshold(); over > 0) limit_ = std::min(limit_, dbToAmp(-over));
 
-    late_.push_back({now, level.weighted * held * held, level.mean * held * held});
+    late_.push_back({now, level.weighted * held * held, level.mean * held * held, level.crestDb});
     for (; !late_.empty() && now - late_.front().at >= kExactLagMs; late_.pop_front())
-        detector_.feedExact(now, powerToDb(late_.front().weighted) + levelDbOffset_, powerToDb(late_.front().mean) + levelDbOffset_);
+        detector_.feedExact(now, powerToDb(late_.front().weighted) + levelDbOffset_, powerToDb(late_.front().mean) + levelDbOffset_,
+                            late_.front().crestDb);
 
     const double meanDb = powerToDb(level.mean) + levelDbOffset_;
     levelDb_ = detector_.active() ? ampToDb(level.peak) + levelDbOffset_ : std::max(meanDb, levelDb_ - 0.6);

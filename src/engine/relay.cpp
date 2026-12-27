@@ -50,6 +50,8 @@ struct Relay::Core {
     std::optional<Detector> start, finished;
     double fraction = 1, userVolume = 1;
     std::optional<Tuning> tuning;
+    std::optional<Memory> memory;
+    std::vector<std::pair<Answer, bool>> answers;
     ComPtr<IAudioMeterInformation> meter;
     ComPtr<ISimpleAudioVolume> volume;
 
@@ -192,6 +194,11 @@ struct Relay::Core {
             }
             if (tuning && ahead) ahead->detector().setTuning(*tuning);
             tuning.reset();
+            if (memory && ahead) ahead->detector().setMemory(*memory);
+            memory.reset();
+            if (ahead)
+                for (const auto& [answer, sure] : answers) ahead->detector().teach(now, answer, sure);
+            answers.clear();
         }
         return !begin || SUCCEEDED(out->Start());
     }
@@ -252,6 +259,9 @@ struct Relay::Core {
             news = std::exchange(status.state, ahead->detector().state()) != status.state;
             status.levelDb = ahead->levelDb();
             status.thresholdDb = ahead->detector().threshold();
+            status.memory = ahead->detector().memory();
+            status.heardMs = ahead->detector().heardMs();
+            status.missed = ahead->detector().letThrough(now);
             if (const auto c = ahead->detector().takeCatch()) status.catches.push_back(*c), news = true;
         }
         if (news) SetEvent(options.engine->event());
@@ -285,6 +295,16 @@ void Relay::play(const Detector& detector, double fraction, double userVolume) {
 void Relay::setTuning(const Tuning& tuning) {
     std::lock_guard lock(core_->mutex);
     core_->tuning = tuning;
+}
+
+void Relay::teach(Answer answer, bool sure) {
+    std::lock_guard lock(core_->mutex);
+    core_->answers.push_back({answer, sure});
+}
+
+void Relay::setMemory(const Memory& memory) {
+    std::lock_guard lock(core_->mutex);
+    core_->memory = memory;
 }
 
 Relay::Status Relay::status() {

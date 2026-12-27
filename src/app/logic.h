@@ -3,7 +3,9 @@
 // Decisions and wording of the tray app that need no window to be tested.
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "engine/audio_engine.h"
@@ -20,6 +22,18 @@ inline constexpr unsigned long kFrozen = 0xC0000194;
 // delay mode, in case that was the reason.
 EngineSettings settingsAfterRestart(EngineSettings settings, int restarts);
 
+// ---------------------------------------------------------------- updates
+struct Version {
+    int major = 0, minor = 0, patch = 0;
+    auto operator<=>(const Version&) const = default;
+};
+std::optional<Version> parseVersion(std::string_view text);  // "1.2.3"
+std::wstring versionText(const Version& version);
+// Where "the latest release" leads: <releases>/tag/v1.2.3 and nothing else.
+std::optional<Version> releaseVersion(std::string_view address, std::string_view releases);
+// The 64 digits that stand for `file` in a list made by sha256sum, or nothing.
+std::string checksumOf(std::string_view list, std::string_view file);
+
 // Task Manager's "Startup apps" page stores its own switch as a small blob.
 bool startupApproved(const std::vector<uint8_t>& blob);
 
@@ -31,6 +45,12 @@ std::wstring rowNote(const AppView& row, double duckPercent, int caught);
 
 // Position on the level bar, 0 to 1.
 double meterPosition(double db);
+
+// What the panel answers after "Missed an earrape" or "That was no earrape".
+std::wstring taughtText(Answer answer, const std::wstring& program);
+
+// One line of the history file.
+std::string historyLine(const std::string& time, const CatchEvent& e, const std::string& what);
 
 std::wstring agoText(double ms);
 std::wstring minutesLeftText(double ms);

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "core/detector.h"
+#include "core/memory.h"
 #include "core/policy.h"
 #include "engine/settings.h"
 
@@ -22,7 +23,9 @@ struct CatchEvent {
     std::wstring exe, path;
     double durationMs = 0;
     bool muted = false;
+    double levelDb = -200, overDb = 0, crestDb = 0;  // see Catch
 };
+using Memories = std::map<std::wstring, Memory>;  // by lower-case program name
 
 struct AppView {
     std::wstring exe, path;  // path is an NT device path, may be empty
@@ -38,12 +41,17 @@ struct AppView {
 struct EngineOptions {
     std::wstring journalPath;
     std::function<void(const CatchEvent&)> onCatch;  // called on the engine thread
+    std::function<void(const CatchEvent&)> onLetThrough;  // much louder than normal, but not enough
+    // What came of teach(). No program: there was nothing to learn from.
+    std::function<void(Answer, const std::wstring& exe, const std::wstring& path)> onTaught;
     std::function<void(bool lowered)> onLowered;     // any app currently turned down
     std::function<void(bool failing)> onSaveFailing; // the journal cannot be written; on its own thread
     // Delay mode holds apps at a whisper. If the engine froze then, they would
     // stay silent, so while one is held it reports in several times a second.
     std::function<void(bool holding)> onHolding;
     std::function<void()> onBeat;
+
+    Memories learned;  // what learned() gave last time
 
     // For tests: manage only these processes, and treat their inaudible signal
     // as if it were this much louder.
@@ -67,12 +75,18 @@ public:
 
     void apply(EngineSettings settings);
     void restoreAll();
+    // The user says that a blast got through, or that what was turned down was
+    // none. The app it was about is the one that fits best.
+    void teach(Answer answer);
+    void forgetLearned();
+    Memories learned() const;  // also after stop()
     void setViewing(bool viewing);  // refresh view() often enough for live meters
     std::vector<AppView> view() const;
 
 private:
     class Impl;
     std::unique_ptr<Impl> impl_;
+    Memories learned_;  // left behind by stop()
 };
 
 // Gives back volumes recorded in the journal, for use after the engine died.

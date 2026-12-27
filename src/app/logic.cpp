@@ -3,10 +3,13 @@
 #include "app/logic.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <format>
 #include <map>
 #include <tuple>
+
+#include "engine/win.h"
 
 namespace ae {
 
@@ -21,6 +24,46 @@ AfterExit afterExit(unsigned long exitCode, double ranMs, int restarts, bool shu
 EngineSettings settingsAfterRestart(EngineSettings settings, int restarts) {
     if (restarts > 0) settings.delay = false;
     return settings;
+}
+
+std::optional<Version> parseVersion(std::string_view text) {
+    Version v;
+    const char *at = text.data(), *const end = at + text.size();
+    for (int* part : {&v.major, &v.minor, &v.patch}) {
+        if (part != &v.major && (at == end || *at++ != '.')) return std::nullopt;
+        if (at == end || *at < '0' || *at > '9') return std::nullopt;
+        const auto [rest, error] = std::from_chars(at, end, *part);
+        if (error != std::errc{}) return std::nullopt;
+        at = rest;
+    }
+    return at == end ? std::optional(v) : std::nullopt;
+}
+
+std::wstring versionText(const Version& v) { return std::format(L"{}.{}.{}", v.major, v.minor, v.patch); }
+
+std::optional<Version> releaseVersion(std::string_view address, std::string_view releases) {
+    if (!address.starts_with(releases)) return std::nullopt;
+    address.remove_prefix(releases.size());
+    if (!address.starts_with("/tag/v")) return std::nullopt;
+    return parseVersion(address.substr(6));
+}
+
+std::string checksumOf(std::string_view list, std::string_view file) {
+    while (!list.empty()) {
+        const auto end = list.find('\n');
+        std::string_view line = list.substr(0, end);
+        list = end == list.npos ? std::string_view{} : list.substr(end + 1);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        // "<64 digits> *name" or "<64 digits>  name"
+        if (line.size() < 67 || line[64] != ' ' || (line[65] != '*' && line[65] != ' ') || line.substr(66) != file) continue;
+        std::string sum(line.substr(0, 64));
+        for (char& c : sum) {
+            if (c >= 'A' && c <= 'F') c = char(c - 'A' + 'a');
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return {};
+        }
+        return sum;
+    }
+    return {};
 }
 
 bool startupApproved(const std::vector<uint8_t>& blob) { return blob.empty() || (blob[0] & 1) == 0; }
@@ -56,6 +99,18 @@ std::wstring rowNote(const AppView& row, double duckPercent, int caught) {
 double meterPosition(double db) {
     constexpr double kQuietest = -48;
     return std::clamp(1 - db / kQuietest, 0.0, 1.0);
+}
+
+std::wstring taughtText(Answer answer, const std::wstring& program) {
+    if (answer == Answer::Missed)
+        return program.empty() ? L"Nothing loud was playing in the last minute." : std::format(L"Got it. {} will be stopped sooner.", program);
+    return program.empty() ? L"Nothing was turned down in the last 10 minutes." : std::format(L"Got it. {} gets more room.", program);
+}
+
+std::string historyLine(const std::string& time, const CatchEvent& e, const std::string& what) {
+    if (e.durationMs <= 0) return std::format("{}  {:<20} {}\n", time, toUtf8(e.exe), what);  // something the user said
+    return std::format("{}  {:<20} {:<12} {:+5.1f} dB over normal, {:.1f} dB, peaks {:.1f} dB, {:.1f} s{}\n", time, toUtf8(e.exe), what, e.overDb,
+                       e.levelDb, e.crestDb, e.durationMs / 1000, e.muted ? ", silenced" : "");
 }
 
 std::wstring agoText(double ms) {

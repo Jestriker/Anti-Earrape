@@ -15,7 +15,28 @@ constexpr double kLagMinMs = 5, kLagMaxMs = 80;
 constexpr double kVerifyMs = 95;          // fast decisions must be confirmed by then
 constexpr double kGateDb = -55;           // quieter than this says nothing about "normal"
 constexpr double kLearnUp = 6, kLearnDown = 0.67;  // dB/s, settles near the 90th percentile
+constexpr double kLeastJump = 5, kLeastShapedJump = 4;  // whatever the user says
+constexpr double kLeastCrest = 1.5, kMostCrest = 7;
+constexpr size_t kShapeLooks = 15, kFewestLooks = 10;  // blocks needed to see a shape
+constexpr struct { size_t looks; double withinDb; } kFlat[] = {{25, 1.2}, {40, 3}};
+constexpr double kFlatPart = 0.93;
+constexpr double kShapedMs = 200;         // a ping fades away in less
+constexpr double kCleanCrest = 0.8;       // this far from squashed is surely not
+constexpr double kMildDb = 3, kMildMs = 250;  // hardly past the threshold, and clean: a loud laugh
+constexpr double kHeldMemoryMs = 20000;
+constexpr double kMostlyBlast = 0.35;     // this much of it is enough
+// Hardly any blast goes on for so long without a break, but music does. The
+// further it is above normal, the longer it takes to believe that.
+constexpr double kMusicMs = 12000, kMostMusicMs = 120000, kMusicDb = 10, kMusicDoublesDb = 3, kBrickCrest = 3.5;
+constexpr double kBreakMs = 300, kBreakDb = 2;  // averaging time, and dB above normal, that make a break
+constexpr double kMostCeilLift = 2.5;     // the user can move the ceiling by this much
+constexpr double kAcceptAbove = 4;        // dB from what was accepted to the new threshold
+constexpr double kNotableDb = 5;          // above normal, worth remembering in case the user complains
+constexpr double kRecallCatchMs = 600000, kGuessMs = 10000;
+constexpr double kStepDb = 2, kMostStepDb = 6, kMostSooner = 6, kMostLater = 8, kClearlyDb = 1.5, kMostGuessed = 3;
+constexpr double kToldPart = 0.3;         // the user's word is remembered for longer than a guess
 constexpr double kAdaptUp = 8;            // dB/s while turned down,
+constexpr double kAdaptUpTold = 1;        // or this if the user missed a catch before,
 constexpr double kAdaptSlower = 4;        // less within this many dB of the ceiling
 constexpr double kForgetMs = 100;         // evidence fades this fast between loud passes
 constexpr double kFalseAlarmMemoryMs = 60000;
@@ -35,22 +56,55 @@ constexpr double kYieldMs = 1500;
 constexpr double kMaxTrialMs = 30000, kMinTrialMs = 4000;
 }  // namespace
 
-Detector::Detector(const Tuning& tuning) : t_(tuning), baseline_(tuning.initialBaselineDb) {
+Detector::Detector(const Tuning& tuning) : t_(tuning), normal_(tuning.initialBaselineDb), recentDb_(tuning.initialBaselineDb) {
     gains_.push_back({-1e9, 1.0});
 }
 
 void Detector::setTuning(const Tuning& tuning) {
     t_ = tuning;
-    learn(baseline_, 0, 0, 0);
+    normal_ = memory_.normalDb(t_.initialBaselineDb);
 }
 
-double Detector::threshold() const {
-    return std::clamp(baseline_ + t_.jumpDb, t_.floorDb, t_.ceilDb);
+void Detector::setMemory(const Memory& memory) {
+    memory_ = memory;
+    normal_ = memory_.normalDb(t_.initialBaselineDb);
+    if (t_.learns) recentDb_ = normal_;
 }
+
+void Detector::setExactTrusted(bool trusted) {
+    if (trusted == exactTrusted_) return;
+    if (learns()) recentDb_ = baseline();
+    exactTrusted_ = trusted;
+}
+
+double Detector::recent() const { return std::clamp(recentDb_, t_.floorDb - t_.jumpDb - 2, t_.ceilDb - t_.jumpDb + 10); }
+
+double Detector::baseline() const {
+    return learns() ? std::clamp(normal_, t_.knownFloorDb - t_.jumpDb - 2, t_.ceilDb - t_.jumpDb + 10) : recent();
+}
+
+double Detector::floor() const {
+    return t_.floorDb + (learns() ? (t_.knownFloorDb - t_.floorDb) * memory_.sure() : 0) + std::min(memory_.biasDb, 0.0);
+}
+
+double Detector::ceiling() const { return t_.ceilDb + std::clamp(memory_.biasDb, 0.0, kMostCeilLift); }
+
+double Detector::threshold() const {
+    return std::clamp(baseline() + std::max(t_.jumpDb + memory_.biasDb, kLeastJump), floor(), ceiling());
+}
+
+double Detector::shapedThreshold() const {
+    if (!learns()) return threshold();
+    const double jump = t_.jumpDb + (t_.shapedJumpDb - t_.jumpDb) * memory_.sure();
+    return std::min(std::max(baseline() + std::max(jump + memory_.biasDb, kLeastShapedJump), floor()), threshold());
+}
+
+double Detector::crestLimit() const { return std::clamp(t_.crestDb + memory_.crestDb, kLeastCrest, kMostCrest); }
 
 double Detector::releaseThreshold() const {
     // What the app got used to counts as normal, but nothing above the ceiling does.
-    return std::max(triggerThreshold_ - kReleaseBelow, std::min(baseline_ + t_.jumpDb - kReleaseBelow, t_.ceilDb));
+    if (forItsShape_) return std::min(triggerThreshold_ - kReleaseBelow / 2 + std::max(0.0, baseline() - baselineThen_), ceiling());
+    return std::max(triggerThreshold_ - kReleaseBelow, std::min(baseline() + t_.jumpDb + memory_.biasDb - kReleaseBelow, ceiling()));
 }
 
 // Normal sound tops the threshold briefly and by a little, a blast by a lot.
@@ -67,10 +121,108 @@ bool Detector::listening(double now) const {
     return (state_ == State::Idle || state_ == State::Releasing) && now >= ignoreUntil_;
 }
 
-void Detector::learn(double levelDb, double dtMs, double upPerSecond, double downPerSecond) {
-    const double diff = levelDb - baseline_;
-    baseline_ += diff > 0 ? std::min(diff, upPerSecond * dtMs / 1000) : std::max(diff, -downPerSecond * dtMs / 1000);
-    baseline_ = std::clamp(baseline_, t_.floorDb - t_.jumpDb - 2, t_.ceilDb - t_.jumpDb + 10);
+void Detector::follow(double levelDb, double dtMs, double upPerSecond, double downPerSecond) {
+    const double from = recent(), diff = levelDb - from;
+    recentDb_ = from + (diff > 0 ? std::min(diff, upPerSecond * dtMs / 1000) : std::max(diff, -downPerSecond * dtMs / 1000));
+}
+
+void Detector::hear(double levelDb, double ms) {
+    memory_.hear(levelDb, ms);
+    heardMs_ += ms;
+    normal_ = memory_.normalDb(t_.initialBaselineDb);
+}
+
+// ---------------------------------------------------------------- the shape of the sound
+
+void Detector::look(double now, double levelDb, double crestDb) {
+    if (now - lookedAt_ > 300) looks_.clear();
+    lookedAt_ = now;
+    looks_.push_back({dbToPower(levelDb), crestDb});
+    if (looks_.size() > std::rbegin(kFlat)->looks) looks_.pop_front();
+}
+
+Detector::Shape Detector::lately() const {
+    double power = 0, crest = 0;
+    size_t n = 0;
+    for (auto it = looks_.rbegin(); it != looks_.rend() && n < kShapeLooks; ++it, ++n) {
+        power += it->power;
+        crest += it->power * it->crestDb;
+    }
+    if (power <= 0) return {kSilenceDb, 12};
+    return {powerToDb(power / double(n)), crest / power};
+}
+
+// Amplified until it is a brick, sound has hardly any peaks left. Screams,
+// tones and hiss have some, but their loudness never changes.
+bool Detector::blastShaped() const {
+    if (!learns() || looks_.size() < kFewestLooks) return false;
+    if (lately().crestDb <= crestLimit()) return true;
+    for (const auto& [n, withinDb] : kFlat) {
+        if (looks_.size() < n) continue;
+        const auto from = looks_.end() - std::ptrdiff_t(n);
+        double power = 0;
+        for (auto it = from; it != looks_.end(); ++it) power += it->power / double(n);
+        const double low = power * dbToPower(-withinDb), high = power * dbToPower(withinDb);
+        const auto even = std::count_if(from, looks_.end(), [&](auto& l) { return l.power > low && l.power < high; });
+        if (double(even) >= kFlatPart * double(n)) return true;
+    }
+    return false;
+}
+
+// Keeps what was loud but let through, in case the user says it was a blast.
+void Detector::remember(double now) {
+    while (!moments_.empty() && now - moments_.front().startMs > kRecallMs) moments_.pop_front();
+    if (looks_.size() < kFewestLooks) return;
+    const Shape s = lately();
+    const double over = s.levelDb - baseline();
+    if (over < kNotableDb) return;
+    const Catch moment{now, 0, false, s.levelDb, over, s.crestDb};
+    if (moments_.empty() || now - moments_.back().startMs > 1000) moments_.push_back(moment);
+    else if (s.levelDb > moments_.back().levelDb) moments_.back() = moment;
+}
+
+std::optional<Catch> Detector::letThrough(double now, double withinMs) const {
+    const Catch* most = nullptr;
+    for (auto& m : moments_)
+        if (now - m.startMs <= withinMs && (!most || m.overDb > most->overDb)) most = &m;
+    return most ? std::optional(*most) : std::nullopt;
+}
+
+void Detector::teach(double now, Answer answer, bool sure) {
+    if (answer == Answer::Missed) {
+        const auto missed = letThrough(now, sure ? kRecallMs : kGuessMs);
+        if (!sure) {
+            if (missed && memory_.biasDb > -kMostGuessed) memory_.biasDb = std::max(memory_.biasDb - kStepDb / 2, -kMostGuessed);
+            return;
+        }
+        const double least = std::max(-kMostSooner, memory_.biasDb - kMostStepDb);
+        memory_.biasDb = std::max(memory_.biasDb - kStepDb, least);
+        if (missed) {
+            // The next one like it has to be clearly past the stop.
+            memory_.forgetAbove(missed->levelDb - 3);
+            normal_ = memory_.normalDb(t_.initialBaselineDb);
+            recentDb_ = std::min(recentDb_, missed->levelDb - missed->overDb);
+            if (missed->crestDb > crestLimit() && missed->crestDb < kMostCrest) memory_.crestDb = missed->crestDb + 0.3 - t_.crestDb;
+            const auto stopped = [&] {
+                return missed->levelDb - kClearlyDb >= (missed->crestDb <= crestLimit() ? shapedThreshold() : threshold());
+            };
+            while (!stopped() && memory_.biasDb > least) memory_.biasDb = std::max(memory_.biasDb - 0.5, least);
+        }
+        moments_.clear();
+        return;
+    }
+    if (!catching_ && now - lastCatchAt_ > kRecallCatchMs) return;
+    const Catch& wrong = catching_ ? current_ : lastCatch_;
+    if (sure) memory_.biasDb = std::min(memory_.biasDb + kStepDb, kMostLater);
+    else if (memory_.biasDb < kMostGuessed) memory_.biasDb = std::min(memory_.biasDb + kStepDb / 2, kMostGuessed);
+    if (const double more = wrong.levelDb + kClearlyDb - shapedThreshold(); sure && more > 0) {
+        // For now this is normal. That fades, so if it was an exception it stays one.
+        if (learns()) memory_.accept(normal_ + more, kToldPart);
+        normal_ = memory_.normalDb(t_.initialBaselineDb);
+        recentDb_ = recent() + more;
+    }
+    lastCatchAt_ = -1e9;
+    release(now);
 }
 
 void Detector::setGain(double now, double gain) {
@@ -102,7 +254,7 @@ void Detector::feedFast(double now, double levelDb) {
     fastAt_ = now;
     fastScore_ += evidence(levelDb);
     const double enough = exactTrusted_ ? needed() : std::min(needed(), t_.sustain + kFastPatience * t_.mostPerPass);
-    if (fastScore_ >= enough) trigger(now, Source::Fast, levelDb);
+    if (fastScore_ >= enough) trigger(now, Source::Fast, levelDb, threshold());
     else if (patience_ > 0 && fastScore_ >= t_.sustain) choppyAt_ = now;
 }
 
@@ -120,7 +272,7 @@ void Detector::feedOutput(double now, double blockDb, double meanDb) {
     const double averageDb = powerToDb(energy_);
     if (state_ == State::Idle) {
         // It got the benefit of the doubt before, and this time it goes on.
-        if (averageDb >= threshold() - kGoesOnDb) trigger(now, Source::Fast, averageDb);
+        if (averageDb >= threshold() - kGoesOnDb) trigger(now, Source::Fast, averageDb, threshold());
         return;
     }
     if (averageDb >= releaseThreshold()) return;
@@ -128,36 +280,60 @@ void Detector::feedOutput(double now, double blockDb, double meanDb) {
     if (blockDb >= releaseThreshold() && averageDb < releaseThreshold() - kOnlyHitsDb) choppy_ = true;
 }
 
-void Detector::feedExact(double now, double blockDb, double meanDb) {
+void Detector::feedExact(double now, double blockDb, double meanDb, double crestDb) {
     if (!exactTrusted_) return;
     const auto [lowDb, highDb] = gainRange(now);
     const double surely = blockDb - highDb;  // at least this loud
     const double maybe = blockDb - lowDb;    // at most this loud
+    const double mean = meanDb - highDb;
+    const bool known = lowDb == highDb;
+    if (known) look(now, mean, crestDb);
+    const bool blast = blastShaped();
+    if (known) {
+        if (now - loudnessAt_ > kBreakMs) loudSince_ = now;  // nobody knows what was in between
+        const double pause = std::clamp(now - loudnessAt_, 10.0, 5000.0);
+        loudness_ += (dbToPower(mean) - loudness_) * (1 - std::exp(-pause / kBreakMs));
+        loudnessAt_ = now;
+        if (powerToDb(loudness_) < baseline() + kBreakDb) loudSince_ = now;
+    }
 
     if (listening(now)) {
+        shapedMs_ = blast && known && lately().levelDb >= shapedThreshold() ? shapedMs_ + 10 : 0;
+        if (shapedMs_ >= kShapedMs) {
+            trigger(now, Source::Exact, lately().levelDb, shapedThreshold());
+            return;
+        }
+        if (state_ == State::Idle) remember(now);
         if (surely >= threshold()) {
             exactScore_ += evidence(surely);
-            if (exactScore_ >= needed()) trigger(now, Source::Exact, surely);
+            if (exactScore_ >= needed()) trigger(now, Source::Exact, surely, threshold());
             else if (patience_ > 0 && exactScore_ >= t_.sustain) choppyAt_ = now;
-        } else {
-            exactScore_ *= std::exp(-10 / kForgetMs);
-            const double mean = meanDb - highDb;
-            if (state_ == State::Idle && lowDb == highDb && mean > kGateDb) learn(mean, 10, kLearnUp, kLearnDown);
+            return;
         }
+        exactScore_ *= std::exp(-10 / kForgetMs);
+        if (state_ != State::Idle || !known || mean <= kGateDb) return;
+        if (!learns()) return follow(mean, 10, kLearnUp, kLearnDown);
+        // Whatever sounds like a blast never becomes normal.
+        if (!blast || mean < shapedThreshold() - kReleaseBelow / 2) hear(mean, 10);
         return;
     }
     if (state_ == State::Idle) return;  // looking away after a user change
 
     if (!confirmed_ && surely >= triggerThreshold_ - 2) confirm(now);
     // A blast is loud nearly all the time, music and speech only at the hits.
-    energy_ += (dbToPower(meanDb - highDb) - energy_) * (1 - std::exp(-10 / kEnergyMs));
-    const bool steady = powerToDb(energy_) >= releaseThreshold();
-    if (surely >= releaseThreshold() && !steady) choppy_ = true;
-    if (surely >= releaseThreshold() && steady) {
+    energy_ += (dbToPower(mean) - energy_) * (1 - std::exp(-10 / kEnergyMs));
+    const bool steady = blast || powerToDb(energy_) >= releaseThreshold();
+    const bool loud = surely >= releaseThreshold();
+    if (loud) choppy_ = !blast && (choppy_ || !steady);
+    if (loud && known && learns()) {
+        judgeHeld(now, mean, crestDb, blast);
+        if (state_ == State::Releasing) return;  // it was fine after all
+    }
+    if (loud && steady) {
         lastLoud_ = lastNotQuiet_ = now;
         current_.levelDb = std::max(current_.levelDb, surely);
         // Even turned down it is louder than the app normally is: go straight to silent.
-        if (confirmed_ && state_ == State::Ducked && surely + ampToDb(t_.duckGain) > baseline_ + 6) {
+        if (confirmed_ && state_ == State::Ducked && surely + ampToDb(t_.duckGain) > baseline() + 6) {
             state_ = State::Muted;
             current_.muted = true;
             setGain(now, t_.muteGain);
@@ -165,9 +341,41 @@ void Detector::feedExact(double now, double blockDb, double meanDb) {
     } else if (maybe >= releaseThreshold() && steady) {
         lastNotQuiet_ = now;  // cannot tell yet: the block may predate the last change
     }
-    // Loud but not extreme: slowly accept it as the app's new normal.
-    if (lowDb == highDb && surely < t_.ceilDb && surely > kGateDb && surely > baseline_)
-        learn(surely, 10, kAdaptUp * std::min(1.0, (t_.ceilDb - surely) / kAdaptSlower), 0);
+    // Loud but not extreme: in games and players it slowly becomes normal.
+    if (!learns() && known && surely < t_.ceilDb && surely > kGateDb && surely > baseline())
+        follow(surely, 10, (memory_.biasDb < 0 ? kAdaptUpTold : kAdaptUp) * std::min(1.0, (t_.ceilDb - surely) / kAdaptSlower), 0);
+}
+
+// Somebody who is simply louder than the others, or music, must not stay down.
+void Detector::judgeHeld(double now, double levelDb, double crestDb, bool blast) {
+    const double pause = now - heldAt_;
+    heldAt_ = now;
+    if (pause > 100) {
+        const double fade = std::exp(-pause / kHeldMemoryMs);
+        heldMs_ *= fade, heldBlastMs_ *= fade, heldPower_ *= fade, heldCrest_ *= fade;
+    }
+    heldMs_ += 10;
+    heldBlastMs_ += blast ? 10 : 0;
+    heldPower_ += 10 * dbToPower(levelDb);
+    heldCrest_ += 10 * dbToPower(levelDb) * crestDb;
+    if (looks_.size() >= kFewestLooks) current_.crestDb = std::min(current_.crestDb, lately().crestDb);
+    else current_.crestDb = std::min(current_.crestDb, crestDb);
+    const double heldDb = powerToDb(heldPower_ / heldMs_), crest = heldCrest_ / heldPower_;
+    if (heldDb >= ceiling()) return;
+    const bool clean = heldBlastMs_ < kMostlyBlast * heldMs_ && crest >= crestLimit() + kCleanCrest;
+    if (clean && heldMs_ < t_.acceptMs && now - duckedAt_ >= kMildMs && current_.levelDb < threshold() + kMildDb) {
+        choppy_ = true;  // next time it has to be loud for longer
+        beginRelease(now, t_.rampMs);
+        return;
+    }
+    const double over = std::max(0.0, heldDb - baseline() - kMusicDb) + (crest > kBrickCrest ? 0 : kMusicDoublesDb);
+    const bool music = now - loudSince_ >= std::min(kMusicMs * std::pow(2.0, over / kMusicDoublesDb), kMostMusicMs);
+    if (!music && (!clean || heldMs_ < t_.acceptMs)) return;
+    memory_.accept(heldDb + kAcceptAbove - (clean ? threshold() : shapedThreshold()) + baseline());
+    normal_ = memory_.normalDb(t_.initialBaselineDb);
+    heldMs_ = heldBlastMs_ = heldPower_ = heldCrest_ = 0;
+    choppy_ = false;
+    beginRelease(now, t_.rampMs);
 }
 
 void Detector::feedMeter(double now, double peakDb) {
@@ -179,13 +387,14 @@ void Detector::feedMeter(double now, double peakDb) {
         const double level = peakDb - kReleaseBelow;
         if (meterOnly_ && level >= threshold()) {
             exactScore_ += evidence(level);
-            if (exactScore_ >= needed()) trigger(now, Source::Meter, level);
+            if (exactScore_ >= needed()) trigger(now, Source::Meter, level, threshold());
             return;
         }
         exactScore_ = 0;
         const double typical = peakDb - kMeterCrestDb;
-        if (state_ == State::Idle && typical > kGateDb && typical < threshold())
-            learn(typical, dt, kLearnUp, kLearnDown);
+        if (state_ == State::Idle && typical > kGateDb && typical < threshold()) {
+            follow(typical, dt, kLearnUp, kLearnDown);
+        }
         return;
     }
     if (state_ == State::Idle) return;
@@ -203,20 +412,24 @@ void Detector::feedMeter(double now, double peakDb) {
 // if it is still loud when it is let go for a test, but bearable, that is it.
 bool Detector::acceptAfterTrial(double now, double levelDb) {
     if (exactTrusted_ || now - trialAt_ >= kYieldMs || levelDb >= t_.ceilDb) return false;
-    learn(levelDb - t_.jumpDb + kReleaseBelow, 1000, 1000, 0);
+    follow(levelDb - t_.jumpDb + kReleaseBelow, 1000, 1000, 0);
     return true;
 }
 
-void Detector::trigger(double now, Source source, double levelDb) {
-    fastScore_ = exactScore_ = 0;
+void Detector::trigger(double now, Source source, double levelDb, double stopDb) {
+    fastScore_ = exactScore_ = shapedMs_ = 0;
     if (acceptAfterTrial(now, levelDb)) return;
     if (!catching_) {
         current_ = {now, 0, false, kSilenceDb};
         catching_ = true;
+        while (!moments_.empty() && now - moments_.back().startMs < 500) moments_.pop_back();  // that was this one
     }
     if (state_ == State::Idle) heldSince_ = now;
     current_.levelDb = std::max(current_.levelDb, levelDb);
-    triggerThreshold_ = threshold();
+    current_.overDb = std::max(current_.overDb, levelDb - baseline());
+    triggerThreshold_ = stopDb;
+    forItsShape_ = stopDb < threshold();
+    baselineThen_ = baseline();
     energy_ = dbToPower(levelDb);
     energyAt_ = now;
     hitsAt_ = -1e9;
@@ -283,7 +496,10 @@ void Detector::finish(double now) {
     state_ = State::Idle;
     setGain(now, 1);
     fastScore_ = exactScore_ = 0;
-    if (catching_ && confirmed_) finished_ = current_;
+    if (catching_ && confirmed_) {
+        finished_ = lastCatch_ = current_;
+        lastCatchAt_ = now;
+    }
     catching_ = false;
     confirmed_ = false;
 }

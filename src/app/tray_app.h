@@ -12,6 +12,8 @@
 #include "app/launch.h"
 #include "app/panel.h"
 #include "app/programs.h"
+#include "app/setup.h"
+#include "app/update.h"
 #include "engine/audio_engine.h"
 
 namespace ae {
@@ -34,17 +36,32 @@ private:
     void openPanel();
     void showMenu(POINT at);
     void command(UINT id);
+    void openSetup();
+    void finishSetup(const SetupAnswers* answers);
 
     bool paused() const { return pausedUntil_ > GetTickCount64(); }
     bool protecting() const { return settings_.enabled && !paused(); }
     void setProtection(bool on);
     void pause(int minutes);
     void setMode(const std::wstring& exe, Mode mode);
+    void setUpdate(bool on);
+    void setOutput(const std::wstring& id);
+    bool readStartup() const;
     void setSensitivity(Sensitivity);
     void setStartup(bool on);
     void setDelay(bool on);
     void applySettings(bool save = true);
-    void takeCatches();
+    void takeEvents();
+    void report(const CatchEvent& e, const char* what);  // from the engine thread
+    void saveLearned();
+
+    void lookForUpdate();
+    void updateChecked();
+    void updateWhenQuiet();
+    bool installUpdate();
+    void updateNow();
+    void notify(const std::wstring& text);
+
     PanelModel model();
     std::vector<AppView> rows() const;
 
@@ -57,6 +74,10 @@ private:
     AudioEngine engine_;
     Programs programs_;
     std::unique_ptr<Panel> panel_;
+    std::unique_ptr<Setup> setup_;
+    std::unique_ptr<Updater> updater_;
+    Handle successor_;  // the new version, until it takes over
+    bool askedForUpdate_ = false;
     HICON icons_[3]{};
     ULONGLONG pausedUntil_ = 0;
     ULONGLONG showActiveUntil_ = 0;
@@ -66,12 +87,22 @@ private:
     bool saveFailing_ = false;
     bool delayDropped_ = false;  // switched off after a crash, not by the user
 
+    struct Event {
+        CatchEvent about;
+        const char* what;  // one of the constants in the .cpp
+    };
     std::mutex mutex_;                // guards arrived_, filled by the engine thread
-    std::vector<CatchEvent> arrived_;
+    std::vector<Event> arrived_;
+    std::string learnedText_;         // as it is on disk
+    std::wstring taught_;
+    ULONGLONG taughtUntil_ = 0;
     std::map<std::wstring, int> catches_;
     std::wstring lastName_, lastTime_;
     ULONGLONG lastAt_ = 0;
     std::vector<std::wstring> menuApps_;
+    std::vector<Output> outputs_;  // as of when the menu or the panel was opened
+    std::wstring unguarded_;       // the output in use, if another one was chosen
+    void readOutputs();
 };
 
 }  // namespace ae

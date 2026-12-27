@@ -13,6 +13,7 @@
 #include "app/canvas.h"
 #include "app/logic.h"
 #include "app/programs.h"
+#include "app/style.h"
 
 namespace ae {
 
@@ -23,6 +24,8 @@ struct PanelModel {
     double duckPercent = 5;
     bool delay = false, delayDropped = false;  // delay mode, and whether a crash switched it off
     bool startsWithWindows = false;
+    std::wstring taught;      // what came of the last answer, or empty
+    std::wstring newVersion;  // one that can be installed, or empty
     std::vector<AppView> rows;
     std::map<std::wstring, int> catches;  // by program, since the app started
 };
@@ -35,7 +38,10 @@ struct PanelActions {
     std::function<void(bool)> setDelay;
     std::function<void(bool)> setStartup;
     std::function<void()> restore;
+    std::function<void(Answer)> teach;
+    std::function<void()> setUp;
     std::function<void()> about;
+    std::function<void()> update;
 };
 
 // Adds "Automatic, Voice, Game, Media, Leave alone" to a menu.
@@ -54,7 +60,7 @@ public:
     void refresh();
 
 private:
-    enum class Kind { None, Protection, Mode, Sensitivity, Delay, Startup, Restore, About };
+    enum class Kind { None, Protection, Mode, Missed, Wrong, Sensitivity, Delay, Startup, Restore, SetUp, About };
     struct Target {
         Kind kind = Kind::None;
         std::wstring exe;
@@ -62,7 +68,6 @@ private:
         Rect area;
         bool same(const Target& o) const { return kind == o.kind && exe == o.exe && index == o.index; }
     };
-    struct Theme;
 
     static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
     LRESULT handle(UINT, WPARAM, LPARAM);
@@ -72,7 +77,6 @@ private:
     void drawHeader(const Theme&);
     void drawRow(const Theme&, const AppView&, float y);
     void drawFooter(const Theme&, float y);
-    void drawSwitch(const Theme&, Rect, bool on);
     void add(Kind, Rect, const std::wstring& exe = {}, int index = 0);
     bool hovered(Kind kind, const std::wstring& exe = {}, int index = 0) const;
     Target at(LPARAM position) const;
@@ -90,7 +94,7 @@ private:
     std::vector<Target> targets_;
     Target focus_, hover_, pressed_;
     bool showFocus_ = false, inMenu_ = false;
-    int scroll_ = 0;
+    int scroll_ = 0, mostRows_ = 6;
     float scale_ = 1;
     RECT anchor_{};
     HICON marks_[3]{};

@@ -9,6 +9,7 @@
 #include "core/journal.h"
 #include "core/levels.h"
 #include "core/lookahead.h"
+#include "core/memory.h"
 #include "core/policy.h"
 #include "engine/journal_store.h"
 #include "engine/settings.h"
@@ -229,7 +230,7 @@ struct Sim {
             }
             late.push_back(level);
             if (late.size() > 4) {
-                if (exact) d.feedExact(now, powerToDb(late.front().weighted), powerToDb(late.front().mean));
+                if (exact) d.feedExact(now, powerToDb(late.front().weighted), powerToDb(late.front().mean), late.front().crestDb);
                 late.pop_front();
             }
             if (!exact) d.feedMeter(now, ampToDb(held));
@@ -325,11 +326,12 @@ TEST("detector: a louder person joining is not kept down") {
     CHECK(s.ducks == before);
     CHECK(s.d.gain() == 1.0);
 }
-TEST("detector: a moderately loud steady sound is accepted within three seconds") {
+TEST("detector: a tone far above the voices stays down, it is not somebody talking") {
     Sim s(Profile::Voice);
     s.play(sig::speech(5000, 0.08));
-    s.play(sig::sine(700, 0.38, 3500));
-    CHECK(s.d.gain() == 1.0);
+    s.lowMs = 0;
+    s.play(sig::sine(700, 0.38, 6000));
+    CHECK(s.lowMs > 5500);
 }
 TEST("detector: loud mastered music does not trigger the media profile") {
     Sim s(Profile::Media);
@@ -484,9 +486,10 @@ TEST("detector: a soft ping in a silent call is left alone") {
 }
 TEST("detector: a music bot in a voice app is accepted after a moment") {
     Sim s(Profile::Voice);
-    s.play(sig::speech(4000, 0.4) + scaled(sig::loudMusic(10000, 1.0), 0.8));
+    // Music looks like a blast. What gives it away is that it goes on.
+    s.play(sig::speech(4000, 0.4) + scaled(sig::loudMusic(30000, 1.0), 0.8));
     s.lowMs = 0;
-    s.play(scaled(sig::loudMusic(30000, 1.0), 0.8));
+    s.play(scaled(sig::loudMusic(60000, 1.0), 0.8));
     CHECK(s.lowMs < 1500);
 }
 TEST("detector: a blast after loud music is silenced, not pumped") {
@@ -683,6 +686,249 @@ TEST("detector: false alarms far apart do not add up") {
         CHECK(d.state() == State::Ducked);
         d.release(now);
     }
+}
+
+// ---------------------------------------------------------------- learning
+// How much of `sound` came through at full volume, in ms.
+static double through(Sim& s, const Signal& sound) {
+    const double before = s.lowMs;
+    s.play(sound);
+    return double(sound.size()) * 1000 / sig::kRate - (s.lowMs - before);
+}
+static Sim call(double peak, double lengthMs = 40000, Sensitivity sensitivity = Sensitivity::Balanced) {
+    Sim s(Profile::Voice, sensitivity);
+    s.play(sig::speech(lengthMs, peak, 21));
+    return s;
+}
+
+TEST("learns: every blast in a row is stopped, not just the first") {
+    for (double talk : {0.05, 0.1, 0.2, 0.4}) {
+        for (double louder : {4.0, 6.0, 10.0}) {
+            if (talk * louder > 2.5) continue;
+            Sim s = call(talk);
+            for (unsigned i = 0; i < 10; ++i) {
+                CHECK(through(s, sig::blast(3000, std::min(1.0, talk * louder), 30 + i)) <= 300);
+                s.play(sig::speech(4000, talk, 60 + i));
+                CHECK(s.d.gain() == 1.0);
+            }
+        }
+    }
+}
+TEST("learns: nor do quick blasts with hardly a pause wear it down") {
+    Sim s = call(0.1);
+    for (unsigned i = 0; i < 40; ++i) {
+        const double heard = through(s, sig::blast(700, 0.5, 30 + i));
+        CHECK(heard <= (i ? 260 : 300));
+        s.play(sig::silence(1300));
+    }
+}
+TEST("learns: a blast never becomes normal") {
+    Sim s = call(0.1);
+    const double before = s.d.baseline();
+    for (unsigned i = 0; i < 20; ++i) s.play(sig::blast(4000, 0.4, 30 + i) + sig::speech(5000, 0.1, 60 + i));
+    CHECK_NEAR(s.d.baseline(), before, 1.5);
+}
+TEST("learns: a blast that breaks a long silence is not taken for music") {
+    for (double pause : {5e3, 13e3, 130e3, 3600e3}) {
+        Sim s = call(0.06);
+        const double before = s.d.threshold();
+        s.now += pause;  // nothing is measured while an app is silent
+        CHECK(through(s, sig::blast(6000, 0.3)) <= 300);
+        CHECK_NEAR(s.d.threshold(), before, 0.5);
+    }
+    Sim fresh(Profile::Voice);  // the clock counts from when Windows started
+    fresh.now = 3600e3;
+    fresh.d.setMemory(call(0.06).d.memory());
+    CHECK(through(fresh, sig::blast(6000, 0.3)) <= 300);
+}
+TEST("learns: the better it knows an app, the earlier it steps in") {
+    Sim fresh(Profile::Voice), known = call(0.06);
+    const Signal blast = sig::blast(2000, 0.17);  // about -18 dB
+    fresh.play(sig::speech(300, 0.06));
+    CHECK(through(fresh, blast) > 1900);
+    CHECK(through(known, blast) <= 300);
+}
+TEST("learns: what it knows survives a restart") {
+    Sim before = call(0.06), after(Profile::Voice);
+    const auto kept = parseMemories(serializeMemories({{L"discord.exe", before.d.memory()}}));
+    after.d.setMemory(kept.at(L"discord.exe"));
+    CHECK_NEAR(after.d.threshold(), before.d.threshold(), 0.3);
+    CHECK(through(after, sig::blast(2000, 0.17)) <= 300);
+}
+TEST("learns: hours of talking at any volume are left alone") {
+    for (double peak : {0.03, 0.06, 0.12, 0.25, 0.5}) {
+        Sim s = call(peak, 1000);
+        for (unsigned i = 0; i < 12; ++i) s.play(sig::speech(15000, peak * (i % 3 ? 1 : 0.6), 300 + i));
+        CHECK(s.ducks == 0);
+    }
+}
+TEST("learns: a ping while people talk is left alone") {
+    for (double peak : {0.1, 0.2}) {
+        Sim s = call(peak);
+        Signal ping = sig::sine(1000, peak * 1.3, 600);
+        for (size_t i = 0; i < ping.size(); ++i) ping[i] *= float(std::exp(-double(i) / sig::kRate / 0.15));
+        for (unsigned i = 0; i < 6; ++i) s.play(ping + sig::speech(3000, peak, 80 + i));
+        CHECK(s.ducks == 0);
+    }
+}
+TEST("learns: somebody much louder than the others is let through after a few seconds, for good") {
+    for (double louder : {3.0, 5.0}) {
+        Sim s = call(0.08);
+        s.play(sig::speech(20000, 0.08 * louder, 90));
+        s.lowMs = 0;
+        for (unsigned i = 0; i < 6; ++i) s.play(sig::speech(10000, 0.08 * louder, 91 + i) + sig::speech(4000, 0.08, 99 + i));
+        CHECK(s.lowMs == 0);
+    }
+}
+TEST("learns: a music bot is let through within half a minute, a blast over it is not") {
+    Sim s = call(0.12);
+    const double level = 0.35;
+    s.play(scaled(sig::loudMusic(35000, 1.0), level));
+    s.lowMs = 0;
+    for (unsigned i = 0; i < 3; ++i) s.play(scaled(sig::loudMusic(20000, 1.0, 5 + i), level));
+    CHECK(s.lowMs == 0);
+    CHECK(through(s, sig::blast(3000, 1.0)) <= 300);
+}
+TEST("learns: told about a miss, it stops the next one like it") {
+    for (double level : {0.065, 0.075}) {
+        Sim s = call(0.1);
+        const Signal blast = sig::blast(2000, level);
+        CHECK(through(s, blast) > 1900);
+        s.play(sig::speech(3000, 0.1, 40));
+        CHECK(s.d.letThrough(s.now).has_value());
+        s.d.teach(s.now, Answer::Missed);
+        CHECK(through(s, blast) <= 350);
+        s.play(sig::speech(30000, 0.1, 41));
+        CHECK(s.d.gain() == 1.0);
+        CHECK(!s.d.letThrough(s.now + 61000).has_value());
+    }
+}
+TEST("learns: told about a false alarm, it lets go at once and leaves the next one alone") {
+    Sim s = call(0.1);
+    const Signal tone = sig::sine(700, 0.3, 1500);
+    CHECK(through(s, tone) <= 300);
+    s.d.teach(s.now, Answer::Wrong);
+    CHECK(s.d.gain() == 1.0);
+    s.play(sig::speech(3000, 0.1, 42));
+    CHECK(through(s, tone) == 1500);
+    CHECK(through(s, sig::blast(3000, 1.0)) <= 60);  // a real one is still one
+}
+TEST("learns: a false alarm at full volume can be corrected too, but a brick never gets through") {
+    Sim s = call(0.4);
+    for (int i = 0; i < 6; ++i) {
+        s.play(sig::sine(900, 0.8, 1500));
+        s.d.teach(s.now, Answer::Wrong);
+        s.play(sig::speech(2000, 0.4, 43));
+    }
+    CHECK(through(s, sig::sine(900, 0.8, 1500)) == 1500);
+    CHECK(through(s, sig::blast(3000, 1.0)) <= 60);
+}
+TEST("learns: answers are limited, and a guess counts for less") {
+    Sim s = call(0.1), guess = call(0.1);
+    const double before = s.d.threshold();
+    for (int i = 0; i < 20; ++i) s.d.teach(s.now, Answer::Missed);
+    CHECK(s.d.threshold() >= before - 7);
+    s.play(sig::speech(60000, 0.1, 44));
+    CHECK(s.ducks <= 3);  // even then, people can still talk
+    guess.d.teach(guess.now, Answer::Missed, false);
+    CHECK(guess.d.threshold() == before);  // nothing was loud, so nothing was missed
+    guess.play(sig::blast(1000, 0.07));
+    guess.d.teach(guess.now, Answer::Missed, false);
+    CHECK_NEAR(guess.d.threshold(), before - 1, 0.5);
+    for (int i = 0; i < 20; ++i) {
+        guess.play(sig::speech(3000, 0.1, 45) + sig::blast(1000, 0.065));
+        guess.d.teach(guess.now, Answer::Missed, false);
+    }
+    CHECK(guess.d.memory().biasDb >= -3);
+}
+TEST("learns: a miss in a game is learned too") {
+    Sim s(Profile::Game);
+    s.play(sig::speech(5000, 0.05));
+    const Signal blast = sig::blast(2000, 0.35);
+    CHECK(through(s, blast) > 1900);
+    s.d.teach(s.now, Answer::Missed);
+    s.play(sig::speech(5000, 0.05));
+    CHECK(through(s, blast) <= 300);
+}
+TEST("learns: players and games are judged as before, whatever is stored") {
+    Sim plain(Profile::Media), stored(Profile::Media);
+    Memory m;
+    for (int i = 0; i < 1000; ++i) m.hear(-40, 100);
+    stored.d.setMemory(m);
+    const Signal sound = sig::speech(5000, 0.3) + scaled(sig::loudMusic(5000, 1.4), 0.9) + sig::blast(500);
+    plain.play(sound);
+    stored.play(sound);
+    CHECK(plain.changes == stored.changes);
+}
+
+TEST("memory: knows the level of the loud moments, and doubts it at first") {
+    Memory m;
+    CHECK(m.normalDb(-20) == -20);
+    CHECK(m.sure() == 0);
+    for (int i = 0; i < 100; ++i) m.hear(i % 10 ? -45 : -30, 10);
+    CHECK(m.normalDb(-20) < -20 && m.normalDb(-20) > -25);
+    for (int i = 0; i < 20000; ++i) m.hear(i % 5 ? -45 : -30, 10);
+    CHECK_NEAR(m.normalDb(-20), -30, 1);
+    CHECK(m.sure() > 0.9);
+}
+TEST("memory: older sound counts less and less") {
+    Memory m;
+    for (int i = 0; i < 100000; ++i) m.hear(-20, 10);
+    CHECK(m.heardMs() <= 304000);
+    for (int i = 0; i < 100000; ++i) m.hear(-40, 10);
+    CHECK_NEAR(m.normalDb(-20), -40, 1.5);
+}
+TEST("memory: an accepted level is normal at once and fades if it does not come back") {
+    Memory m;
+    for (int i = 0; i < 6000; ++i) m.hear(-35, 10);
+    m.accept(-22);
+    CHECK_NEAR(m.normalDb(-20), -22, 2);
+    for (int i = 0; i < 6000; ++i) m.hear(-35, 10);
+    CHECK(m.normalDb(-20) < -30);
+    m.accept(-50);  // quieter than normal changes nothing
+    CHECK(m.normalDb(-20) < -30);
+}
+TEST("memory: nonsense is ignored") {
+    Memory m;
+    m.hear(std::nan(""), 10);
+    m.hear(-200, 10);
+    m.hear(-20, -5);
+    CHECK(m.heardMs() == 0);
+    m.hear(40, 10);
+    CHECK(m.heardMs() == 10);
+    CHECK(m.normalDb(-20) <= 1);
+}
+TEST("memory: the file survives a round trip") {
+    Memory a, b;
+    for (int i = 0; i < 3000; ++i) a.hear(-60 + i % 50, 10);
+    a.biasDb = -4.5, a.crestDb = 1.25;
+    b.biasDb = 2;
+    const std::map<std::wstring, Memory> all{{L"discord.exe", a}, {L"my game 100%.exe", b}, {L"\u043c\u0443\u0437\u044b\u043a\u0430.exe", b}};
+    const auto back = parseMemories(serializeMemories(all));
+    CHECK(back.size() == 3);
+    CHECK_NEAR(back.at(L"discord.exe").normalDb(-20), a.normalDb(-20), 0.01);
+    CHECK_NEAR(back.at(L"discord.exe").heardMs(), a.heardMs(), 1);
+    CHECK(back.at(L"discord.exe").biasDb == -4.5 && back.at(L"discord.exe").crestDb == 1.25);
+    CHECK(back.at(L"my game 100%.exe") == b);
+    CHECK(back.at(L"\u043c\u0443\u0437\u044b\u043a\u0430.exe") == b);
+    CHECK(serializeMemories(back) == serializeMemories(parseMemories(serializeMemories(back))));
+}
+TEST("memory: programs nothing is known about are not written down") {
+    CHECK(parseMemories(serializeMemories({{L"game.exe", {}}, {L"", {}}})).empty());
+}
+TEST("memory: damaged lines are skipped, the rest is kept") {
+    Memory m;
+    m.hear(-30, 5000);
+    const std::string good = serializeMemories({{L"discord.exe", m}});
+    CHECK(parseMemories("").empty());
+    CHECK(parseMemories("something else\n" + good).empty());
+    for (std::string bad : {"half.exe 1.0\n", "x.exe nan nan 1 2 3\n", "%zz.exe 0 0\n", "%\n", "\n", " \n", "x.exe 99 0 1\n"})
+        CHECK(parseMemories(good + bad).size() == 1);
+    CHECK(parseMemories(good.substr(0, good.size() - 4)).empty());     // cut off
+    CHECK(parseMemories(good.substr(0, good.size() - 1) + " 5\n").empty());  // too long
+    std::string windows;
+    for (char c : good) windows += c == '\n' ? "\r\n" : std::string(1, c);
+    CHECK(parseMemories(windows).size() == 1);
 }
 
 // ---------------------------------------------------------------- delay mode
@@ -1065,6 +1311,90 @@ TEST("app: automatic modes are not written to the settings file") {
     s.modes[L"a.exe"] = Mode::Auto;
     CHECK(serializeSettings(s).find("a.exe") == std::string::npos);
 }
+TEST("app: the answers of the first start survive a round trip") {
+    EngineSettings s;
+    s.setUp = true;
+    s.update = false;
+    s.output = L"{0.0.0.00000000}.{6eda985b-0000-4000-8000-123456789abc}";
+    s.focus = {L"discord.exe", L"a = b.exe"};
+    CHECK(parseSettings(serializeSettings(s)) == s);
+}
+
+TEST("app: a settings file from before the first-start questions changes nothing") {
+    const auto s = parseSettings("enabled = 1\nsensitivity = balanced\nduck = 5\ndelay = 1\n");
+    CHECK(s.delay && s.update && !s.setUp);
+    CHECK(s.output.empty() && s.focus.empty());
+    CHECK(s.modeOf(L"discord.exe") == Mode::Auto);
+    CHECK(s.modeOf(L"anything.exe") == Mode::Auto);
+}
+
+TEST("app: with a choice of apps, the others are left alone") {
+    EngineSettings s;
+    s.focus = {L"discord.exe"};
+    CHECK(s.modeOf(L"discord.exe") == Mode::Auto);
+    CHECK(s.modeOf(L"spotify.exe") == Mode::Off);
+    s.setMode(L"spotify.exe", Mode::Auto);  // picked in the panel later
+    CHECK(s.modeOf(L"spotify.exe") == Mode::Auto);
+    s.setMode(L"game.exe", Mode::Voice);
+    CHECK(s.modeOf(L"game.exe") == Mode::Voice);
+    s.setMode(L"discord.exe", Mode::Off);
+    CHECK(s.modeOf(L"discord.exe") == Mode::Off);
+}
+
+TEST("app: choosing a mode without a choice of apps does not make one") {
+    EngineSettings s;
+    s.setMode(L"spotify.exe", Mode::Media);
+    s.setMode(L"spotify.exe", Mode::Auto);
+    CHECK(s.focus.empty());
+    CHECK(s.modeOf(L"other.exe") == Mode::Auto);
+}
+
+TEST("app: versions are compared by number, not by letter") {
+    CHECK(*parseVersion("1.10.0") > *parseVersion("1.9.9"));
+    CHECK(*parseVersion("2.0.0") > *parseVersion("1.99.99"));
+    CHECK(*parseVersion("1.2.0") == *parseVersion("1.2.0"));
+    CHECK(versionText(*parseVersion("1.12.3")) == L"1.12.3");
+    for (const char* bad : {"", "1", "1.2", "1.2.", "1.2.3.4", "1.2.3-beta", "v1.2.3", " 1.2.3", "1.-2.3", "1.2.99999999999", "../../x"})
+        CHECK(!parseVersion(bad));
+}
+
+TEST("app: only a release of this project counts as a new version") {
+    const std::string_view releases = "https://github.com/Jestriker/Anti-Earrape/releases";
+    CHECK(releaseVersion("https://github.com/Jestriker/Anti-Earrape/releases/tag/v1.2.0", releases) == Version(1, 2, 0));
+    CHECK(!releaseVersion("https://github.com/Jestriker/Anti-Earrape/releases", releases));  // no release yet
+    CHECK(!releaseVersion("https://github.com/Other/Anti-Earrape/releases/tag/v9.0.0", releases));
+    CHECK(!releaseVersion("http://github.com/Jestriker/Anti-Earrape/releases/tag/v9.0.0", releases));
+    CHECK(!releaseVersion("https://github.com/Jestriker/Anti-Earrape/releases/tag/v9.0.0/../../x", releases));
+    CHECK(!releaseVersion("https://github.com/Jestriker/Anti-Earrape/releases/tag/nightly", releases));
+    CHECK(!releaseVersion("", releases));
+}
+
+TEST("app: the checksum of the right file is used, or none") {
+    const std::string a(64, 'a'), b = "97B3710A289001927682070cbd76e481ab82940f0266a139429fd2eba79d8eb1";
+    const std::string list = a + " *LICENSE\r\n" + b + " *Anti-Earrape.exe\r\n";
+    CHECK(checksumOf(list, "Anti-Earrape.exe") == "97b3710a289001927682070cbd76e481ab82940f0266a139429fd2eba79d8eb1");
+    CHECK(checksumOf(a + "  LICENSE", "LICENSE") == a);
+    CHECK(checksumOf(list, "Earrape.exe").empty());
+    CHECK(checksumOf(a.substr(1) + " *Anti-Earrape.exe", "Anti-Earrape.exe").empty());
+    CHECK(checksumOf(std::string(64, 'g') + " *Anti-Earrape.exe", "Anti-Earrape.exe").empty());
+    CHECK(checksumOf("<html>not found</html>", "Anti-Earrape.exe").empty());
+    CHECK(checksumOf("", "Anti-Earrape.exe").empty());
+}
+
+TEST("app: the history has one line of numbers per event") {
+    CatchEvent e{.exe = L"discord.exe", .path = L"", .durationMs = 2340, .muted = true, .levelDb = -4.2, .overDb = 24.8, .crestDb = 3.1};
+    const auto line = historyLine("2026-12-27 14:03:22", e, "caught");
+    CHECK(line == "2026-12-27 14:03:22  discord.exe          caught       +24.8 dB over normal, -4.2 dB, peaks 3.1 dB, 2.3 s, silenced\n");
+    CHECK(historyLine("2026-12-27 14:03:22", {.exe = L"discord.exe", .path = L""}, "told: missed") == "2026-12-27 14:03:22  discord.exe          told: missed\n");
+}
+
+TEST("app: the answer to a lesson says what it was about") {
+    CHECK(taughtText(Answer::Missed, L"Discord") == L"Got it. Discord will be stopped sooner.");
+    CHECK(taughtText(Answer::Wrong, L"Discord") == L"Got it. Discord gets more room.");
+    CHECK(taughtText(Answer::Missed, L"") == L"Nothing loud was playing in the last minute.");
+    CHECK(taughtText(Answer::Wrong, L"") == L"Nothing was turned down in the last 10 minutes.");
+}
+
 TEST("app: the guard restores after a kill and also restarts after a crash") {
     CHECK(afterExit(0, 5000, 0, false) == AfterExit::Nothing);
     CHECK(afterExit(1, 5000, 0, false) == AfterExit::Restore);           // Task Manager: the user wanted it gone

@@ -98,6 +98,13 @@ void Canvas::chevron(float x, float y, Color c) {
     target_->DrawLine({x, y + 1.75f}, {x + 3.5f, y - 1.75f}, brush_.Get(), 1.5f, round_.Get());
 }
 
+void Canvas::tick(Rect r, Color c) {
+    brush_->SetColor(c);
+    const D2D1_POINT_2F low{r.x + r.w * 0.42f, r.y + r.h * 0.70f};
+    target_->DrawLine({r.x + r.w * 0.24f, r.y + r.h * 0.52f}, low, brush_.Get(), 2, round_.Get());
+    target_->DrawLine(low, {r.x + r.w * 0.76f, r.y + r.h * 0.32f}, brush_.Get(), 2, round_.Get());
+}
+
 ComPtr<IDWriteTextLayout> Canvas::layout(std::wstring_view s, Font font, float width, float height) {
     ComPtr<IDWriteTextLayout> out;
     dwrite_->CreateTextLayout(s.data(), UINT32(s.size()), fonts_[int(font)].Get(), width, height, &out);

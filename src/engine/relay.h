@@ -42,6 +42,9 @@ public:
         State state = State::Idle;
         double levelDb = kSilenceDb, thresholdDb = 0;
         std::vector<Catch> catches;
+        Memory memory;             // what the detector has learned so far
+        double heardMs = 0;
+        std::optional<Catch> missed;
     };
 
     explicit Relay(Options options);
@@ -53,6 +56,8 @@ public:
     // that and play it.
     void play(const Detector& detector, double fraction, double userVolume);
     void setTuning(const Tuning& tuning);
+    void teach(Answer answer, bool sure);
+    void setMemory(const Memory& memory);
     Status status();
     // How loud it is in the output, as the mixer's own meter shows it.
     double playedDb() const;

@@ -16,7 +16,7 @@ Someone on voice chat (or a game, or a video) suddenly blasts painfully loud aud
 
 - No driver, no virtual audio device, no injection into other processes. They risk anti-cheat bans and broken audio.
 - Games are never delayed. A few hundredths of a second matter there.
-- No recording, no network access, no telemetry.
+- No recording, no telemetry. The network is used for updates only.
 - It cannot pick out one person inside Discord. Windows only sees Discord's finished mix.
 - Apps in WASAPI exclusive mode bypass the Windows mixer and cannot be protected.
 
@@ -58,6 +58,22 @@ A clip recorder (Medal and similar) plays a silent copy of other apps' sound, so
 In test signals, normal sound stays above -3 dB (K-weighted) for at most 40 ms at a time, even brickwalled music. Blasts stay there for as long as they last. That gap is what the tuning in `src/core/policy.cpp` relies on.
 
 Apps are treated as voice, game or media, chosen from the program name and adjustable per app.
+
+### Learning (voice apps)
+
+Up to version 1.1.0 the floor was fixed at -16 dB, and normal loudness was whatever had been playing recently. Real Discord calls turned out to sit around -38 dB with loud moments near -22 dB. In a call like that a blast at -18 dB hurts and was ignored, and one that lasted became the new normal, so the next one was ignored as well.
+
+For voice apps whose own samples can be read, this is what happens now:
+
+- **Memory.** Each program has a histogram of how loud its sound has been, in 1 dB steps over about the last five minutes of sound. "Normal" is its 90th percentile. It is saved, and counts for less after a restart so that a new call can still move it.
+- **The floor follows certainty.** It starts at -16 dB and goes down to -32 dB as the memory fills up.
+- **Shape.** Clipped, squashed noise has peaks less than 5.5 dB above its average, talking has 10 to 20. Sound with that shape, or with a level that does not move, is stopped 7 dB above normal instead of 11 to 16.
+- **What is learned.** Nothing that sounds like a blast. A clean voice that stays loud is accepted after three seconds. Anything else has to play without a break for 12 seconds, and twice as long for every 3 dB beyond 10 dB above normal, up to two minutes. So a blast that goes on for minutes without a pause does get through in the end. The alternative is music that never comes back.
+- **The user's word.** "Missed an earrape" moves that program's threshold down far enough to have caught it, 2 dB at least. "That was no earrape" moves it up and makes that level normal for a while. Turning the app down or up by hand at such a moment counts as a guess, moves it by 1 dB, and never by more than 3 dB in total.
+
+Games, media and apps without readable samples are judged as before.
+
+Tested with made-up calls at three loudness levels: speech from Windows' built-in voices, screams, clipped microphones, tones, noise and music. Two sets of these were generated after the tuning was finished and never used for it. In those, 178 of 192 blasts were stopped, against 79 by version 1.1.0. Five minutes of talking per level was never turned down by either. The price is that loud music in a call is held down for longer until it is accepted: 15 to 52 seconds, where 1.1.0 needed 0 to 45.
 
 ### States
 
@@ -103,6 +119,18 @@ Switching over loses about 150 ms of sound, so it waits up to three seconds for 
 - After a power cut, the next start reads the journal and restores each app as soon as it shows up in the mixer. A volume the user has changed since is left alone.
 - Every lowered volume carries a fingerprint: it is rounded to x.xx37 %, which no slider produces. The journal can lag behind by a step or two when the program dies in the middle of a fade, but the fingerprint still tells the program's own volumes from the user's.
 - If the journal cannot be written, protection carries on, the write is repeated every second and the tray and panel show a warning.
+
+### Which output and which apps
+
+The first start asks. Without an answer everything is guarded. If the chosen output is not connected, all are guarded, because being protected in the wrong place is better than not at all. If Windows uses another output than the chosen one, the panel says that this one is not guarded. Volumes that a crash left turned down are given back on every output.
+
+### Updates
+
+- The newest version number comes from where `releases/latest` redirects to. It must be a release of this project with a plain x.y.z version.
+- The program is compared with the SHA-256 published in the same release, after the download and again before it is put in place. This catches damaged downloads. It does not protect against someone who controls the GitHub account.
+- A running program cannot be overwritten but can be renamed. The old file becomes `Anti-Earrape.exe.old`, the new one takes its name and is started, and asks the old copy to close like any newer copy does.
+- If the new one ends before it takes over, the old copy is still running and puts its file back. If it crashes twice within its first minute, its guard does the same. That version is then never installed again.
+- It is installed when no app is playing sound, no app is turned down, and neither the panel nor the setup window is open.
 
 ## Approaches considered
 

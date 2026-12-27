@@ -59,14 +59,16 @@ Tuning makeTuning(Profile profile, Sensitivity sensitivity) {
         case Profile::Game:
             t.jumpDb = 14; t.floorDb = -8; t.ceilDb = -4; t.sustain = 8; t.steepDb = 2.5; t.mostPerPass = 5;
             t.initialBaselineDb = -20;
+            t.learns = false;
             break;
         case Profile::Media:
             t.jumpDb = 14; t.floorDb = -8; t.ceilDb = -4; t.sustain = 8; t.steepDb = 2.5; t.mostPerPass = 5;
             t.initialBaselineDb = -18;
+            t.learns = false;
             break;
     }
-    if (sensitivity == Sensitivity::Relaxed) { t.jumpDb += 3; t.floorDb += 3; t.ceilDb += 2; }
-    if (sensitivity == Sensitivity::Strict) { t.jumpDb -= 3; t.floorDb -= 4; t.ceilDb -= 3; }
+    if (sensitivity == Sensitivity::Relaxed) { t.jumpDb += 3; t.shapedJumpDb += 3; t.floorDb += 3; t.knownFloorDb += 3; t.ceilDb += 2; }
+    if (sensitivity == Sensitivity::Strict) { t.jumpDb -= 3; t.shapedJumpDb -= 2; t.floorDb -= 4; t.knownFloorDb -= 4; t.ceilDb -= 3; }
     return t;
 }
 

@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
             loudest = std::max(loudest, db);
             if (db >= d.threshold()) d.feedFast(now, db);
             late.push_back(l);
-            if (late.size() > 4) { d.feedExact(now, powerToDb(late.front().weighted), powerToDb(late.front().mean)); late.pop_front(); }
+            if (late.size() > 4) { d.feedExact(now, powerToDb(late.front().weighted), powerToDb(late.front().mean), late.front().crestDb); late.pop_front(); }
             d.update(now);
             if (d.active()) down += 10;
             if (d.state() == State::Ducked && last != State::Ducked) { ++ducks; std::printf("  %6.2f s lowered (threshold %.1f dB, block %.1f dB)\n", now / 1000, d.threshold(), db); }

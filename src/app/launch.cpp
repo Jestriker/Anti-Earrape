@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "app/logic.h"
+#include "app/update.h"
+#include "app/version.h"
 #include "engine/audio_engine.h"
 
 namespace ae {
@@ -33,13 +35,17 @@ Launch Launch::parse() {
         else if (a == L"--data") l.data = next, ++i;
         else if (a == L"--only") l.only = wcstoul(next, nullptr, 10), ++i;
         else if (a == L"--calibrate") l.calibrationDb = _wtof(next), ++i;
+        else if (a == L"--updates") l.updates = next, ++i;
     }
+    // Only a test may look anywhere else.
+    if (!l.testing()) l.updates = L"https://github.com/Jestriker/Anti-Earrape/releases";
     LocalFree(arguments);
     return l;
 }
 
 std::wstring Launch::testArguments() const {
-    return testing() ? std::format(L" --data \"{}\" --only {} --calibrate {}", data, only, calibrationDb) : L"";
+    if (!testing()) return L"";
+    return std::format(L" --data \"{}\" --only {} --calibrate {}", data, only, calibrationDb) + (updates.empty() ? L"" : L" --updates " + updates);
 }
 
 std::wstring Launch::folder() const {
@@ -141,6 +147,11 @@ int runGuard(const Launch& launch) {
         Instance instance(launch);
         if (!instance.take(0)) return 0;  // a new copy is already running and restores by itself
         recoverVolumes(launch.journalPath());
+    }
+    const bool newOne = code >= 0xC0000000 && ran < kProvenMs && launch.restarts >= 1;
+    if (newOne && next != AfterExit::Nothing && !GetSystemMetrics(SM_SHUTTINGDOWN) && putReplacedBack(launch.updateFolder(), AE_VERSION)) {
+        startSelf(L" --startup" + launch.testArguments());
+        return 0;
     }
     if (next == AfterExit::Restart) {
         const int restarts = ran > 10 * 60 * 1000.0 ? 1 : launch.restarts + 1;

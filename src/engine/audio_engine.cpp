@@ -44,6 +44,9 @@ constexpr float kLeastHeldVolume = 0.01f;
 constexpr double kSleptMs = 1000;           // the loop never takes that long unless the PC was asleep
 constexpr double kBeatMs = 250;
 
+constexpr double kAnswerMs = 600000;        // a catch longer ago than this is not what the user means
+constexpr double kTellAboveDb = 8, kTellPauseMs = 10000;  // what is worth a line in the history
+
 bool differs(float a, float b) { return std::fabs(a - b) > kSameVolume; }
 
 // The session identifier looks like
@@ -135,8 +138,17 @@ struct App {
     int relayMismatches = 0;
     State relayState = State::Idle;
     double relayThresholdDb = 0;
+    Memory relayMemory;
+    double relayHeardMs = 0;
+    std::optional<Catch> relayMissed;
+
+    double caughtAt = -1e9;        // when the last catch ended
+    double missedAt = -1e9;        // when something was last reported as let through
 
     State state() const { return held ? relayState : detector.state(); }
+    const Memory& memory() const { return held ? relayMemory : detector.memory(); }
+    double heardMs() const { return held ? relayHeardMs : detector.heardMs(); }
+    std::optional<Catch> letThrough(double now) const { return held ? relayMissed : detector.letThrough(now); }
     int echoes = 0;         // checks in a row in which its meter only copied another app
     double lastEchoCheck = -1e9;
     bool recorder = false;  // listens to the output instead of playing something
@@ -160,6 +172,7 @@ struct Endpoint {
     double retryAt = 0;
     bool wanted = false;
     bool broken = false;  // Windows dropped it: open it again from scratch
+    bool guarded = true;  // if not, it is only open to give back what a crash left turned down
 };
 
 Journal withPending(const std::vector<JournalEntry>& pending) {
@@ -177,6 +190,7 @@ public:
     void start(EngineOptions options, EngineSettings settings) {
         options_ = std::move(options);
         settings_ = std::move(settings);
+        for (auto& [exe, memory] : options_.learned) learned_[exe].memory = memory;
         inbox_ = std::make_shared<Inbox>();
         Handle ready(CreateEventW(nullptr, TRUE, FALSE, nullptr));
         thread_ = std::thread([this, r = ready.get()] { run(r); });
@@ -198,6 +212,23 @@ public:
     void restoreAll() {
         restore_ = true;
         SetEvent(inbox_->event());
+    }
+    void teach(Answer answer) {
+        {
+            std::lock_guard lock(mutex_);
+            answers_.push_back(answer);
+        }
+        SetEvent(inbox_->event());
+    }
+    void forgetLearned() {
+        forget_ = true;
+        SetEvent(inbox_->event());
+    }
+    Memories learned() const {
+        std::lock_guard lock(mutex_);
+        Memories out;
+        for (auto& [exe, known] : learned_) out[exe] = known.memory;
+        return out;
     }
     void setViewing(bool viewing) {
         viewing_ = viewing;
@@ -261,6 +292,7 @@ private:
             dropRelay(*app);
             app->detector.release(now_);
             applyGain(*app);
+            keepLearned(*app);
         }
         beat();
         saveJournal(true);
@@ -300,7 +332,7 @@ private:
             timeout = 10;
         } else if (lowered) {
             timeout = DWORD(kPassMs);
-        } else if (running || lowered_) {  // lowered_: periodic() has yet to report that it is over
+        } else if (running || lowered_ || playing_) {  // the last two: periodic() has yet to report that it is over
             timeout = DWORD(viewing_ ? kViewingMs : kPeriodicMs);
         } else if (recording) {
             timeout = 1000;  // in case it starts to play something itself
@@ -312,18 +344,29 @@ private:
 
     void handleRequests() {
         std::optional<EngineSettings> next;
+        std::vector<Answer> answers;
         {
             std::lock_guard lock(mutex_);
             next = std::exchange(nextSettings_, std::nullopt);
+            answers.swap(answers_);
         }
         if (next) {
+            const bool elsewhere = next->output != settings_.output;
             settings_ = std::move(*next);
+            if (elsewhere) refreshDevices();
             for (auto& [pid, app] : apps_) configure(*app);
+        }
+        for (const Answer answer : answers) learnFrom(answer);
+        if (forget_.exchange(false)) {
+            for (auto& [pid, app] : apps_) setMemory(*app, {});
+            std::lock_guard lock(mutex_);
+            learned_.clear();
         }
         if (restore_.exchange(false))
             for (auto& [pid, app] : apps_) {
                 dropRelay(*app);
                 app->relayRetryAt = now_ + kRelayRetryMs;
+                if (app->detector.active()) app->detector.teach(now_, Answer::Wrong, false);
                 app->detector.yield(now_);
                 applyGain(*app);
             }
@@ -359,20 +402,42 @@ private:
         ComPtr<IMMDeviceCollection> devices;
         if (!enumerator_) return connect();
         if (FAILED(enumerator_->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devices))) return rebuildSoon(1000);
-        std::vector<std::wstring> present;
+        std::map<std::wstring, ComPtr<IMMDevice>> present;
         UINT count = 0;
         devices->GetCount(&count);
         for (UINT i = 0; i < count; ++i) {
             ComPtr<IMMDevice> device;
             LPWSTR raw = nullptr;
             if (FAILED(devices->Item(i, &device)) || FAILED(device->GetId(&raw))) continue;
-            std::wstring id = takeString(raw);
-            present.push_back(id);
-            if (Endpoint* known = findEndpoint(id)) scanSessions(*known);
-            else openEndpoint(std::move(id), std::move(device));
+            present[takeString(raw)] = std::move(device);
         }
-        dropEndpoints([&](const Endpoint& ep) { return std::find(present.begin(), present.end(), ep.id) == present.end(); });
+        // The user's choice, unless it is unplugged: then rather all than none.
+        const bool chosen = present.contains(settings_.output);
+        const auto guards = [&](const std::wstring& id) { return !chosen || id == settings_.output; };
+        for (auto& [id, device] : present) {
+            if (!guards(id)) continue;
+            if (Endpoint* known = findEndpoint(id)) {
+                known->guarded = true;
+                scanSessions(*known);
+            } else {
+                openEndpoint(id, device, true);
+            }
+        }
+        dropEndpoints([&](const Endpoint& ep) {
+            return !present.contains(ep.id) || (!guards(ep.id) && (ep.guarded || !owes(ep.id)));
+        });
+        for (auto& [id, device] : present) {
+            if (guards(id) || !owes(id)) continue;
+            if (Endpoint* known = findEndpoint(id)) scanSessions(*known);
+            else openEndpoint(id, device, false);
+        }
         settlePending();
+    }
+
+    // Is there an app on this output that may still be turned down?
+    bool owes(const std::wstring& endpoint) const {
+        const std::string id = toUtf8(endpoint);
+        return std::ranges::any_of(pending_, [&](const JournalEntry& e) { return e.id.starts_with(id); });
     }
 
     template <class F>
@@ -394,8 +459,9 @@ private:
         return nullptr;
     }
 
-    void openEndpoint(std::wstring id, ComPtr<IMMDevice> device) {
+    void openEndpoint(std::wstring id, ComPtr<IMMDevice> device, bool guarded) {
         auto ep = std::make_unique<Endpoint>();
+        ep->guarded = guarded;
         ep->id = std::move(id);
         ep->device = std::move(device);
         if (FAILED(ep->device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr,
@@ -452,6 +518,7 @@ private:
         s->volume->GetMute(&muted);
         s->userMuted = muted != FALSE;
         s->userVolume = s->applied = currentVolume(s->volume.Get(), 1);
+        if (!ep.guarded) return restoreIfLeftLowered(*s);
         s->active = state == AudioSessionStateActive;
         s->endpoint = &ep;
         s->key = ++lastKey_;
@@ -468,6 +535,7 @@ private:
             app->path = programPath(id);
             app->exe = normalizeExe(app->path);
             configure(*app);
+            if (const auto known = learned_.find(app->exe); known != learned_.end()) app->detector.setMemory(known->second.memory);
             isNew = true;
         }
         if (s->active) app->lastPlaying = now_;
@@ -531,8 +599,11 @@ private:
             if (const auto app = apps_.find(s->pid); app != apps_.end()) {
                 app->second->detector.release(now_);
                 report(*app->second);
+                keepLearned(*app->second);
                 closeTap(*app->second);
+                const std::wstring exe = app->second->exe;
                 apps_.erase(app);
+                passOn(exe, s->pid);
             }
         }
     }
@@ -561,9 +632,11 @@ private:
     }
 
     void userChanged(Session& s, float volume, bool muted) {
-        s.userMuted = muted;
+        const bool wasMuted = std::exchange(s.userMuted, muted);
         App& app = *apps_[s.pid];
         const float current = currentVolume(s.volume.Get(), volume);
+        const bool wasActive = app.detector.active();
+        guess(app, s, current, muted && !wasMuted);
         app.relayRetryAt = std::max(app.relayRetryAt, now_ + kAfterUserMs);
         if (app.held) {
             if (adoptWhileHeld(s, current)) dropRelay(app);
@@ -581,10 +654,24 @@ private:
         s.userVolume = s.applied = current;
         volumeMovedAt_ = now_;
         journalDirty_ = true;
-        if (app.detector.active()) {
+        if (wasActive) {
             app.detector.yield(now_);
             applyGain(app);
         }
+    }
+
+    // Somebody who reaches for the volume right after a loud moment, or while we
+    // hold the app down, tells us something. Only a hint: it may be about
+    // something else, and other programs change volumes too.
+    void guess(App& app, const Session& s, float current, bool nowMuted) {
+        if (!watched(app) || resolve(app.mode, app.exe) != Profile::Voice) return;
+        const bool lowered = app.state() != State::Idle;
+        std::optional<Answer> answer;
+        if (!lowered && (nowMuted || (current < s.userVolume * 0.8f && differs(current, s.applied)))) answer = Answer::Missed;
+        if (lowered && !app.held && current > s.applied && differs(current, s.applied)) answer = Answer::Wrong;
+        if (!answer) return;
+        if (app.held) app.relay->teach(*answer, false);
+        else app.detector.teach(now_, *answer, false);
     }
 
     // Takes over what somebody else set a held app to. We know to the digit what
@@ -597,8 +684,7 @@ private:
 
     // ------------------------------------------------------------ apps
     void configure(App& app) {
-        const auto it = settings_.modes.find(app.exe);
-        app.mode = it == settings_.modes.end() ? Mode::Auto : it->second;
+        app.mode = settings_.modeOf(app.exe);
         Tuning t = makeTuning(resolve(app.mode, app.exe), settings_.sensitivity);
         t.duckGain = std::clamp(settings_.duckPercent, 1.0, 50.0) / 100;
         if (app.relay && !wantsRelay(app)) dropRelay(app);
@@ -647,8 +733,79 @@ private:
     void report(App& app) {
         if (const auto c = app.detector.takeCatch()) report(app, *c);
     }
-    void report(const App& app, const Catch& c) {
-        if (options_.onCatch) options_.onCatch({app.exe, app.path, c.durationMs, c.muted});
+    void report(App& app, const Catch& c) {
+        app.caughtAt = now_;
+        if (options_.onCatch) options_.onCatch(event(app, c));
+    }
+    static CatchEvent event(const App& app, const Catch& c) {
+        return {app.exe, app.path, c.durationMs, c.muted, c.levelDb, c.overDb, c.crestDb};
+    }
+
+    // ------------------------------------------------------------ learning
+    struct Known {
+        Memory memory;
+        double heardMs = 0;  // by the process it is from
+        DWORD pid = 0;
+    };
+
+    // Discord runs as several processes. The one that heard the most knows best.
+    void keepLearned(const App& app, bool taught = false) {
+        std::lock_guard lock(mutex_);
+        const auto known = learned_.find(app.exe);
+        if (app.exe.empty() || (known == learned_.end() && app.memory() == Memory{})) return;
+        Known& k = known == learned_.end() ? learned_[app.exe] : known->second;
+        const bool heir = !apps_.contains(k.pid) && app.heardMs() > 0;  // the one it is from has ended
+        if (taught || k.pid == app.pid || heir || app.heardMs() > k.heardMs) k = {app.memory(), app.heardMs(), app.pid};
+    }
+
+    // Once the process that knew best has ended, the others of its program go on from there.
+    void passOn(const std::wstring& exe, DWORD ended) {
+        const auto known = learned_.find(exe);
+        if (known == learned_.end() || known->second.pid != ended) return;
+        for (auto& [pid, other] : apps_)
+            if (other->exe == exe) setMemory(*other, known->second.memory);
+    }
+
+    void setMemory(App& app, const Memory& memory) {
+        if (app.held) app.relay->setMemory(memory), app.relayMemory = memory;
+        else app.detector.setMemory(memory);
+    }
+
+    // Finds out which app the user means, and tells it.
+    void learnFrom(Answer answer) {
+        App* best = nullptr;
+        double most = 0;
+        for (auto& [pid, app] : apps_) {
+            if (!watched(*app)) continue;
+            double fits = 0;
+            if (answer == Answer::Wrong) {
+                if (app->state() != State::Idle) fits = 2 * kAnswerMs;
+                else fits = kAnswerMs - (now_ - app->caughtAt);
+            } else if (const auto missed = app->letThrough(now_)) {
+                fits = 1 + missed->overDb;
+            } else if (now_ - app->lastPlaying < Detector::kRecallMs && resolve(app->mode, app->exe) == Profile::Voice) {
+                fits = 1;
+            }
+            if (fits > most) most = fits, best = app.get();
+        }
+        if (best) {
+            best->caughtAt = -1e9;
+            if (best->held) {
+                best->relay->teach(answer, true);
+            } else {
+                best->detector.teach(now_, answer);
+                applyGain(*best);
+                keepLearned(*best, true);
+                for (auto& [pid, other] : apps_) {
+                    if (other.get() == best || other->exe != best->exe) continue;
+                    Memory memory = other->memory();
+                    memory.biasDb = best->memory().biasDb;
+                    memory.crestDb = best->memory().crestDb;
+                    setMemory(*other, memory);
+                }
+            }
+        }
+        if (options_.onTaught) options_.onTaught(answer, best ? best->exe : L"", best ? best->path : L"");
     }
 
     // ------------------------------------------------------------ delay mode
@@ -710,6 +867,9 @@ private:
         if (!heldAsMeant(app)) return dropRelay(app, true);
         app.relayState = status.state;
         app.relayThresholdDb = status.thresholdDb;
+        app.relayMemory = status.memory;
+        app.relayHeardMs = status.heardMs;
+        app.relayMissed = status.missed;
         app.levelDb = status.levelDb;
         app.relayPeakDb = std::max(app.relayPeakDb, status.peakDb);
         if (now_ - app.meterReadAt >= kViewingMs) {  // it holds each peak for longer than that
@@ -739,6 +899,9 @@ private:
     void hold(App& app) {
         if (options_.onHolding && !std::exchange(holding_, true)) options_.onHolding(true);
         closeTap(app);
+        app.relayMemory = app.detector.memory();
+        app.relayHeardMs = app.detector.heardMs();
+        app.relayMissed.reset();
         app.held = true;
         applyGain(app);
         app.relay->play(app.detector, kHeldFraction, userVolume(app));
@@ -978,7 +1141,7 @@ private:
             if (level.peak > 0) app.lastTapSound = now_;
             const double block = powerToDb(level.weighted), mean = powerToDb(level.mean);
             app.detector.feedExact(now_, block <= kSilenceDb ? kSilenceDb : block - volumeDb,
-                                   mean <= kSilenceDb ? kSilenceDb : mean - volumeDb);
+                                   mean <= kSilenceDb ? kSilenceDb : mean - volumeDb, level.crestDb);
             if (!app.detector.active()) app.levelDb = std::max(mean - volumeDb, app.levelDb - 0.6);
         }
         if (FAILED(hr)) {
@@ -1066,6 +1229,12 @@ private:
     void periodic() {
         bool lowered = false;
         for (auto& [pid, app] : apps_) {
+            keepLearned(*app);
+            if (const auto missed = app->letThrough(now_); missed && missed->overDb >= kTellAboveDb &&
+                                                           missed->startMs > app->missedAt + kTellPauseMs && now_ - missed->startMs > 1000) {
+                app->missedAt = missed->startMs;
+                if (options_.onLetThrough) options_.onLetThrough(event(*app, *missed));
+            }
             if (app->held) {
                 lowered |= app->relayState != State::Idle;
                 continue;
@@ -1102,6 +1271,7 @@ private:
             if (!app->recorder) view.push_back({app->exe, app->path, app->mode, resolve(app->mode, app->exe), app->state(),
                             now_ - app->lastPlaying < 1000, app->levelDb,
                             app->held ? app->relayThresholdDb : app->detector.threshold(), app->held});
+        playing_ = std::ranges::any_of(view, &AppView::playing);
         std::lock_guard lock(mutex_);
         view_ = std::move(view);
     }
@@ -1129,10 +1299,12 @@ private:
     EngineSettings settings_;
     std::shared_ptr<Inbox> inbox_;
     std::thread thread_;
-    std::atomic<bool> stop_{false}, restore_{false}, viewing_{false};
+    std::atomic<bool> stop_{false}, restore_{false}, forget_{false}, viewing_{false};
     mutable std::mutex mutex_;
     std::optional<EngineSettings> nextSettings_;
     std::vector<AppView> view_;
+    std::vector<Answer> answers_;
+    std::map<std::wstring, Known> learned_;  // changed by the engine thread only
 
     // Engine thread only.
     double now_ = 0;
@@ -1149,6 +1321,7 @@ private:
     bool cleanStart_ = true;
     bool journalDirty_ = true;
     double rebuildAt_ = kNever;
+    bool playing_ = false;  // as last published
     bool lowered_ = false;
     bool holding_ = false;  // what the guard was told
     double nextBeat_ = 0;
@@ -1165,11 +1338,16 @@ void AudioEngine::start(EngineOptions options, EngineSettings settings) {
     impl_->start(std::move(options), std::move(settings));
 }
 void AudioEngine::stop() {
-    if (impl_) impl_->stop();
+    if (!impl_) return;
+    impl_->stop();
+    learned_ = impl_->learned();
     impl_.reset();
 }
 void AudioEngine::apply(EngineSettings settings) { if (impl_) impl_->apply(std::move(settings)); }
 void AudioEngine::restoreAll() { if (impl_) impl_->restoreAll(); }
+void AudioEngine::teach(Answer answer) { if (impl_) impl_->teach(answer); }
+void AudioEngine::forgetLearned() { if (impl_) impl_->forgetLearned(); }
+Memories AudioEngine::learned() const { return impl_ ? impl_->learned() : learned_; }
 void AudioEngine::setViewing(bool viewing) { if (impl_) impl_->setViewing(viewing); }
 std::vector<AppView> AudioEngine::view() const { return impl_ ? impl_->view() : std::vector<AppView>{}; }
 

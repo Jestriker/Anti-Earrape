@@ -22,6 +22,7 @@ struct BlockLevel {
     double mean = 0;      // K-weighted power averaged over the whole block
     double raw = 0;       // unweighted counterpart of `weighted`
     float peak = 0;       // largest absolute sample
+    double crestDb = 12;  // how far the peak is above the average: talking 6 to 11, a squashed blast 1 to 5
 };
 
 // Measures blocks of interleaved float audio. Keeps filter state between blocks.

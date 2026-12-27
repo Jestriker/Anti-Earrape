@@ -36,7 +36,7 @@ public:
 
 private:
     struct Late {
-        double at, weighted, mean;
+        double at, weighted, mean, crestDb;
     };
     Detector detector_;
     LevelMeter meter_;

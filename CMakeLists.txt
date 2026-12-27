@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AntiEarrape VERSION 1.1.0 LANGUAGES CXX RC)
+project(AntiEarrape VERSION 1.2.0 LANGUAGES CXX RC)
 
 if(NOT MSVC)
   message(FATAL_ERROR "Build with MSVC (Visual Studio 2022 or its Build Tools).")
@@ -19,12 +19,12 @@ add_link_options(/guard:cf /CETCOMPAT $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:R
 
 add_library(ae_core STATIC
   src/core/levels.cpp src/core/policy.cpp src/core/detector.cpp src/core/journal.cpp
-  src/core/lookahead.cpp)
+  src/core/lookahead.cpp src/core/memory.cpp)
 target_include_directories(ae_core PUBLIC src)
 
 add_library(ae_engine STATIC
   src/engine/audio_engine.cpp src/engine/journal_store.cpp src/engine/file.cpp src/engine/settings.cpp
-  src/engine/relay.cpp)
+  src/engine/relay.cpp src/engine/outputs.cpp)
 target_link_libraries(ae_engine PUBLIC ae_core ole32 avrt mmdevapi)
 
 add_library(ae_logic STATIC src/app/logic.cpp)
@@ -33,13 +33,14 @@ target_link_libraries(ae_logic PUBLIC ae_engine)
 configure_file(src/app/version.h.in generated/app/version.h @ONLY)
 add_executable(app WIN32
   src/app/main.cpp src/app/launch.cpp src/app/tray_app.cpp src/app/panel.cpp src/app/canvas.cpp
-  src/app/programs.cpp src/app/startup.cpp src/app/app.rc res/app.manifest)
+  src/app/programs.cpp src/app/startup.cpp src/app/style.cpp src/app/setup.cpp src/app/update.cpp src/app/app.rc res/app.manifest)
 set_target_properties(app PROPERTIES OUTPUT_NAME Anti-Earrape)
 target_include_directories(app PRIVATE ${CMAKE_BINARY_DIR}/generated)
-target_link_libraries(app PRIVATE ae_logic advapi32 user32 gdi32 shell32 d2d1 dwrite dwmapi version delayimp)
+target_link_libraries(app PRIVATE ae_logic advapi32 user32 gdi32 shell32 d2d1 dwrite dwmapi version winhttp bcrypt delayimp)
 # The guard is a second copy of this program that only sleeps, so load
 # everything it does not need when it is first used.
 target_link_options(app PRIVATE /DELAYLOAD:d2d1.dll /DELAYLOAD:dwrite.dll /DELAYLOAD:dwmapi.dll
+  /DELAYLOAD:winhttp.dll /DELAYLOAD:bcrypt.dll
   /DELAYLOAD:version.dll /DELAYLOAD:avrt.dll /DELAYLOAD:mmdevapi.dll)
 
 add_executable(replay EXCLUDE_FROM_ALL tests/replay.cpp)
@@ -51,6 +52,6 @@ target_link_libraries(e2e PRIVATE ae_engine advapi32 user32 winmm)
 enable_testing()
 add_executable(unit tests/unit.cpp)
 target_link_libraries(unit PRIVATE ae_logic)
-foreach(group levels policy detector delay journal app)
+foreach(group levels policy detector delay learns memory journal app)
   add_test(NAME ${group} COMMAND unit ${group})
 endforeach()

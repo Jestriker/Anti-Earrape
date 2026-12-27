@@ -25,6 +25,15 @@ struct Tuning {
     double holdMs = 150;
     double maxHoldMs = 1500;
     double rampMs = 120;
+
+    // Voices have a shape that blasts do not, so voice apps are also judged by
+    // that and by what was learned about them. Mastered music looks like a
+    // blast: in games and players only loudness counts.
+    bool learns = true;
+    double knownFloorDb = -32;      // the floor once it is known how loud the app normally is
+    double shapedJumpDb = 7;        // like jumpDb, for sound with the shape of a blast
+    double crestDb = 5.5;           // peaks no further above the average than this: squashed
+    double acceptMs = 3000;         // a clean voice that was held this long is the app's new normal
 };
 
 // Lower-cases ASCII and strips any directory part.

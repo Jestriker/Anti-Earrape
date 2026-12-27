@@ -101,6 +101,7 @@ BlockLevel LevelMeter::process(const float* in, size_t frames) {
         }
         if (back == slices) out.mean = w * norm;
     }
+    if (loudest > 0) out.crestDb = ampToDb(out.peak) - powerToDb(loudest / double(frames));
     return out;
 }
 

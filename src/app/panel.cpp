@@ -10,39 +10,16 @@
 #include <format>
 
 #include "app/resource.h"
+#include "app/style.h"
 #include "app/version.h"
 
 namespace ae {
 
 namespace {
 constexpr wchar_t kClass[] = L"AntiEarrapePanel";
-constexpr float kWidth = 376, kPad = 16, kHeader = 76, kRow = 60, kFooter = 194, kEmpty = 72;
+constexpr float kWidth = 376, kPad = 16, kHeader = 76, kRow = 60, kTeach = 102, kFooter = kTeach + 194, kEmpty = 72;
 constexpr int kMaxRows = 6;
 constexpr UINT_PTR kRefreshTimer = 1;
-
-const wchar_t* modeLabel(Mode mode) {
-    switch (mode) {
-        case Mode::Voice: return L"Voice";
-        case Mode::Game: return L"Game";
-        case Mode::Media: return L"Media";
-        case Mode::Off: return L"Leave alone";
-        default: return L"Automatic";
-    }
-}
-const wchar_t* profileLabel(Profile profile) {
-    return modeLabel(profile == Profile::Voice ? Mode::Voice : profile == Profile::Game ? Mode::Game : Mode::Media);
-}
-
-bool appsUseLightTheme() {
-    DWORD light = 1, bytes = sizeof light;
-    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
-                 RRF_RT_REG_DWORD, nullptr, &light, &bytes);
-    return light != 0;
-}
-bool highContrast() {
-    HIGHCONTRASTW hc{sizeof hc};
-    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof hc, &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
-}
 }  // namespace
 
 void appendModeItems(HMENU menu, UINT firstId, Mode current, Profile automatic) {
@@ -54,28 +31,6 @@ void appendModeItems(HMENU menu, UINT firstId, Mode current, Profile automatic) 
     }
     CheckMenuRadioItem(menu, firstId, firstId + kModeCount - 1, firstId + UINT(current), MF_BYCOMMAND);
 }
-
-// Blue is the colour of the "wear ear protection" sign, orange that of foam
-// earplugs. Orange only ever means that something is being turned down.
-struct Panel::Theme {
-    Color back, raised, line, text, quiet, guard, onGuard, loud, track;
-
-    static Theme current() {
-        if (highContrast()) {
-            const auto sys = [](int index) {
-                const COLORREF c = GetSysColor(index);
-                return Color{GetRValue(c) / 255.f, GetGValue(c) / 255.f, GetBValue(c) / 255.f, 1};
-            };
-            const Color text = sys(COLOR_WINDOWTEXT), back = sys(COLOR_WINDOW), mark = sys(COLOR_HIGHLIGHT);
-            return {back, back, text, text, text, mark, sys(COLOR_HIGHLIGHTTEXT), sys(COLOR_HOTLIGHT), sys(COLOR_GRAYTEXT)};
-        }
-        if (appsUseLightTheme())
-            return {rgb(0xF2F6F8), rgb(0xFFFFFF), rgb(0xCBD8DF), rgb(0x0D2230), rgb(0x496372),
-                    rgb(0x00629E), rgb(0xFFFFFF), rgb(0xB54800), rgb(0xD5E0E6)};
-        return {rgb(0x13222C), rgb(0x1D313D), rgb(0x34505F), rgb(0xEDF4F7), rgb(0xA3B9C5),
-                rgb(0x4BA6DC), rgb(0x0B1820), rgb(0xFF9345), rgb(0x2C4452)};
-    }
-};
 
 // ------------------------------------------------------------------ window
 Panel::Panel(HWND owner, Programs& programs, PanelActions actions)
@@ -123,7 +78,7 @@ void Panel::close() {
         if (mark) DestroyIcon(std::exchange(mark, nullptr));
 }
 
-int Panel::visibleRows() const { return std::min(int(model_.rows.size()), kMaxRows); }
+int Panel::visibleRows() const { return std::min(int(model_.rows.size()), mostRows_); }
 
 float Panel::height() const {
     return kHeader + (model_.rows.empty() ? kEmpty : float(visibleRows()) * kRow) + kFooter;
@@ -141,6 +96,8 @@ void Panel::place() {
         for (auto& mark : marks_)
             if (mark) DestroyIcon(std::exchange(mark, nullptr));
     }
+    const float room = float(info.rcWork.bottom - info.rcWork.top) / scale_ - 24 - kHeader - kFooter;
+    mostRows_ = std::clamp(int(room / kRow), 1, kMaxRows);
     const int w = int(std::lround(kWidth * scale_)), h = int(std::lround(height() * scale_)), gap = int(12 * scale_);
     const RECT& work = info.rcWork;
     const int middle = (anchor_.left + anchor_.right) / 2;
@@ -155,7 +112,7 @@ void Panel::refresh() {
     if (!window_) return;
     const float before = height();
     model_ = actions_.read();
-    scroll_ = std::clamp(scroll_, 0, std::max(0, int(model_.rows.size()) - kMaxRows));
+    scroll_ = std::clamp(scroll_, 0, std::max(0, int(model_.rows.size()) - mostRows_));
     if (height() != before) place();
     InvalidateRect(window_, nullptr, FALSE);
 }
@@ -246,7 +203,10 @@ void Panel::press(const Target& t) {
         case Kind::Delay: actions_.setDelay(!model_.delay); break;
         case Kind::Startup: actions_.setStartup(!model_.startsWithWindows); break;
         case Kind::Restore: actions_.restore(); break;
-        case Kind::About: actions_.about(); break;
+        case Kind::Missed: actions_.teach(Answer::Missed); break;
+        case Kind::Wrong: actions_.teach(Answer::Wrong); break;
+        case Kind::SetUp: return actions_.setUp();
+        case Kind::About: model_.newVersion.empty() ? actions_.about() : actions_.update(); break;
         case Kind::None: return;
     }
     refresh();
@@ -318,22 +278,15 @@ void Panel::paint() {
     if (model_.rows.empty()) {
         canvas_->text({kPad, y, kWidth - 2 * kPad, kEmpty}, L"Apps appear here as soon as they play sound.", Font::Body, theme.quiet);
         y += kEmpty;
-    } else if (int(model_.rows.size()) > kMaxRows) {
-        const float all = kRow * kMaxRows, part = all * kMaxRows / float(model_.rows.size());
-        canvas_->fill({kWidth - 5, kHeader + (all - part) * float(scroll_) / float(model_.rows.size() - kMaxRows), 3, part}, theme.line, 1.5f);
+    } else if (int(model_.rows.size()) > mostRows_) {
+        const float all = kRow * float(mostRows_), part = all * float(mostRows_) / float(model_.rows.size());
+        canvas_->fill({kWidth - 5, kHeader + (all - part) * float(scroll_) / float(int(model_.rows.size()) - mostRows_), 3, part}, theme.line, 1.5f);
     }
     drawFooter(theme, y);
     if (showFocus_)
         for (auto& t : targets_)
             if (t.same(focus_)) canvas_->stroke(t.area.grown(2), theme.text, 7, 2);
     canvas_->end();
-}
-
-void Panel::drawSwitch(const Theme& theme, Rect r, bool on) {
-    const float knob = r.h - 8;
-    if (on) canvas_->fill(r, theme.guard, r.h / 2);
-    else canvas_->stroke(r, theme.quiet, r.h / 2, 1.5f);
-    canvas_->fill({on ? r.right() - knob - 4 : r.x + 4, r.y + 4, knob, knob}, on ? theme.onGuard : theme.quiet, knob / 2);
 }
 
 void Panel::drawHeader(const Theme& theme) {
@@ -351,7 +304,7 @@ void Panel::drawHeader(const Theme& theme) {
     canvas_->text({x, two ? 16.f : 26.f, right - x, 24}, statusText(s), Font::Title, which == 1 ? theme.loud : theme.text);
     if (two) canvas_->text({x, 39, right - x, 18}, model_.lastCatch, Font::Small, theme.quiet);
     const Rect toggle{kWidth - kPad - 44, 26, 44, 24};
-    drawSwitch(theme, toggle, on);
+    drawSwitch(*canvas_, theme, toggle, on);
     add(Kind::Protection, toggle);
 }
 
@@ -404,6 +357,19 @@ void Panel::drawFooter(const Theme& theme, float y) {
     canvas_->fill({0, y, kWidth, kFooter + 1}, theme.raised);
     canvas_->fill({0, y, kWidth, 1}, theme.line);
 
+    // Teaching
+    canvas_->text({kPad, y + 11, kWidth - 2 * kPad, 22}, L"Did it get one wrong?", Font::Body, theme.text);
+    canvas_->text({kPad, y + 31, kWidth - 2 * kPad, 18}, model_.taught.empty() ? L"Tell it right after, and it learns from that." : model_.taught,
+                  Font::Small, model_.taught.empty() ? theme.quiet : theme.text);
+    const float half = (kWidth - 2 * kPad - 8) / 2;
+    const Rect missed{kPad, y + 57, half, 30}, wrong{kPad + half + 8, y + 57, half, 30};
+    drawButton(*canvas_, theme, missed, L"Missed an earrape", hovered(Kind::Missed));
+    add(Kind::Missed, missed);
+    drawButton(*canvas_, theme, wrong, L"That was no earrape", hovered(Kind::Wrong));
+    add(Kind::Wrong, wrong);
+    y += kTeach;
+    canvas_->fill({kPad, y, kWidth - 2 * kPad, 1}, theme.line);
+
     // Sensitivity
     canvas_->text({kPad, y + 12, 90, 30}, L"Sensitivity", Font::Body, theme.text);
     const Rect group{kWidth - kPad - 234, y + 12, 234, 30};
@@ -425,26 +391,28 @@ void Panel::drawFooter(const Theme& theme, float y) {
     canvas_->text({kPad, y + 73, delay.x - 10 - kPad, 18},
                   model_.delayDropped ? L"Switched off, because the app had to restart." : L"Cuts blasts before you hear them. Adds 0.06 s.",
                   Font::Small, theme.quiet);
-    drawSwitch(theme, delay, model_.delay);
+    drawSwitch(*canvas_, theme, delay, model_.delay);
     add(Kind::Delay, delay);
 
     // Start with Windows
     canvas_->text({kPad, y + 104, 200, 30}, L"Start with Windows", Font::Body, theme.text);
     const Rect toggle{kWidth - kPad - 44, y + 107, 44, 24};
-    drawSwitch(theme, toggle, model_.startsWithWindows);
+    drawSwitch(*canvas_, theme, toggle, model_.startsWithWindows);
     add(Kind::Startup, toggle);
 
     // Actions
     const std::wstring restore = L"Restore all volumes now";
     const Rect button{kPad, y + 148, canvas_->textWidth(restore, Font::Small) + 28, 30};
-    canvas_->fill(button, hovered(Kind::Restore) ? theme.track : theme.back, 6);
-    canvas_->stroke(button, theme.line, 6);
-    canvas_->text(button, restore, Font::Small, theme.text, Align::Center);
+    drawButton(*canvas_, theme, button, restore, hovered(Kind::Restore));
     add(Kind::Restore, button);
-    const std::wstring about = L"About version " AE_VERSION_W;
+    const Rect setUp{button.right() + 8, button.y, canvas_->textWidth(L"Set up", Font::Small) + 28, button.h};
+    drawButton(*canvas_, theme, setUp, L"Set up", hovered(Kind::SetUp));
+    add(Kind::SetUp, setUp);
+    const bool update = !model_.newVersion.empty();
+    const std::wstring about = update ? L"Get " + model_.newVersion : L"Version " AE_VERSION_W;
     const float aboutW = canvas_->textWidth(about, Font::Small);
     const Rect link{kWidth - kPad - aboutW, y + 148, aboutW, 30};
-    canvas_->text(link, about, Font::Small, hovered(Kind::About) ? theme.text : theme.quiet);
+    canvas_->text(link, about, Font::Small, update ? theme.guard : hovered(Kind::About) ? theme.text : theme.quiet);
     if (hovered(Kind::About)) canvas_->fill({link.x, link.y + 23, link.w, 1}, theme.text);
     add(Kind::About, link);
 }

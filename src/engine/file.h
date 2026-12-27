@@ -7,7 +7,9 @@
 
 namespace ae {
 
-std::optional<std::string> readFile(const std::wstring& path);
+std::optional<std::string> readFile(const std::wstring& path, size_t most = 4 * 1024 * 1024);
+// Adds to the end of a file. Once it is larger than `most`, the older half goes.
+void appendFile(const std::wstring& path, std::string_view text, size_t most);
 // Replaces the file in one step and waits until it is on the disk, so a power
 // cut leaves either the old or the new content, never half of it.
 bool writeFileAtomic(const std::wstring& path, std::string_view content);

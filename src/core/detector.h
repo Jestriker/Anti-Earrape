@@ -4,6 +4,7 @@
 #include <deque>
 #include <optional>
 
+#include "core/memory.h"
 #include "core/policy.h"
 
 namespace ae {
@@ -15,7 +16,12 @@ struct Catch {
     double durationMs = 0;
     bool muted = false;
     double levelDb = -200;
+    double overDb = 0;    // above what is normal for the app
+    double crestDb = 12;  // see BlockLevel
 };
+
+// What the user can tell it. It moves the point at which this app is stopped.
+enum class Answer { Missed, Wrong };
 
 // Decides, for one app, how far to turn it down. No clocks, no audio API:
 // the caller passes the time in and applies gain() to the user's volume.
@@ -31,7 +37,7 @@ public:
 
     // One block of the app's own audio. Arrives late and is measured after the
     // app's current gain, so the detector works out which gain it was made with.
-    void feedExact(double now, double blockDb, double meanDb);
+    void feedExact(double now, double blockDb, double meanDb, double crestDb = 12);
 
     // The app's peak meter, measured before its volume.
     void feedMeter(double now, double peakDb);
@@ -44,7 +50,7 @@ public:
     }
 
     // Whether feedExact() data can be relied on. Without it the meter decides.
-    void setExactTrusted(bool trusted) { exactTrusted_ = trusted; }
+    void setExactTrusted(bool trusted);
     bool exactTrusted() const { return exactTrusted_; }
 
     // Whether the meter is the only source at all (no output capture either).
@@ -61,8 +67,21 @@ public:
     State state() const { return state_; }
     bool active() const { return state_ != State::Idle; }
     double threshold() const;
-    double baseline() const { return baseline_; }
+    double shapedThreshold() const;  // the same for sound with the shape of a blast
+    double baseline() const;           // normal loudness
     std::optional<Catch> takeCatch();
+
+    // What it has learned, to be kept until the next start.
+    const Memory& memory() const { return memory_; }
+    void setMemory(const Memory& memory);
+    double heardMs() const { return heardMs_; }  // how much of that is its own
+
+    // The loudest thing lately that was let through, if it was clearly louder
+    // than normal.
+    static constexpr double kRecallMs = 60000;
+    std::optional<Catch> letThrough(double now, double withinMs = kRecallMs) const;
+    // `sure` if the user said so, not if it is only a guess from what they did.
+    void teach(double now, Answer answer, bool sure = true);
 
 private:
     enum class Source { Fast, Exact, Meter };
@@ -71,14 +90,28 @@ private:
         double highDb;
     };
 
-    void trigger(double now, Source source, double levelDb);
+    void trigger(double now, Source source, double levelDb, double stopDb);
     bool acceptAfterTrial(double now, double levelDb);
     void confirm(double now);
     void beginRelease(double now, double rampMs);
     void finish(double now);
     void setGain(double now, double gain);
     GainRange gainRange(double now) const;
-    void learn(double levelDb, double dtMs, double upPerSecond, double downPerSecond);
+    void follow(double levelDb, double dtMs, double upPerSecond, double downPerSecond);
+    void hear(double levelDb, double ms);
+    struct Shape {
+        double levelDb, crestDb;
+    };
+    void look(double now, double levelDb, double crestDb);
+    Shape lately() const;
+    bool blastShaped() const;
+    void remember(double now);
+    void judgeHeld(double now, double levelDb, double crestDb, bool blast);
+    double crestLimit() const;
+    double ceiling() const;
+    double floor() const;
+    double recent() const;
+    bool learns() const { return t_.learns && exactTrusted_; }
     double releaseThreshold() const;
     double evidence(double levelDb) const;
     double needed() const;
@@ -87,7 +120,10 @@ private:
     Tuning t_;
     State state_ = State::Idle;
     double gain_ = 1;
-    double baseline_;
+    Memory memory_;
+    double normal_;             // what the memory says
+    double recentDb_;           // follows the sound within seconds: for all that is not learned
+    double heardMs_ = 0;
     bool exactTrusted_ = false;
     bool meterOnly_ = false;
 
@@ -99,7 +135,22 @@ private:
     int falseAlarms_ = 0;
     double falseAlarmAt_ = -1e9;
 
+    struct Look {
+        double power, crestDb;
+    };
+    std::deque<Look> looks_;    // the last blocks of the app's own sound
+    double lookedAt_ = -1e9;
+    double shapedMs_ = 0;       // how long it has been loud and shaped like a blast
+    std::deque<Catch> moments_; // the loudest of each second that got through
+    Catch lastCatch_;
+    double lastCatchAt_ = -1e9;
+    // Loud sound that was held down lately, and how much of it had the shape of a blast.
+    double heldMs_ = 0, heldBlastMs_ = 0, heldPower_ = 0, heldCrest_ = 0, heldAt_ = -1e9;
+    double loudSince_ = 0, loudness_ = 0, loudnessAt_ = -1e9;  // without a break, and the average that tells
+
     bool confirmed_ = false;
+    bool forItsShape_ = false;  // caught at the lower threshold
+    double baselineThen_ = 0;
     double duckedAt_ = 0;
     double triggerThreshold_ = 0;
     double lastLoud_ = -1e9;

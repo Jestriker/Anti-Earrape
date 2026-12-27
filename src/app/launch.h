@@ -21,6 +21,7 @@ struct Launch {
     std::wstring data;
     DWORD only = 0;
     double calibrationDb = 0;
+    std::wstring updates;     // where to look for new versions
 
     static Launch parse();
     bool testing() const { return !data.empty(); }
@@ -29,6 +30,9 @@ struct Launch {
     std::wstring folder() const;        // where settings and the journal live
     std::wstring journalPath() const { return folder() + L"\\volumes.journal"; }
     std::wstring settingsPath() const { return folder() + L"\\settings.ini"; }
+    std::wstring learnedPath() const { return folder() + L"\\learned.txt"; }
+    std::wstring historyPath() const { return folder() + L"\\history.txt"; }
+    std::wstring updateFolder() const { return folder() + L"\\update"; }
     std::wstring instanceName() const;  // same for all copies that share a folder
 };
 

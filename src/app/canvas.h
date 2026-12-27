@@ -40,6 +40,7 @@ public:
     void fill(Rect r, Color c, float radius = 0);
     void stroke(Rect r, Color c, float radius, float width = 1);
     void chevron(float x, float y, Color c);
+    void tick(Rect r, Color c);
     void text(Rect r, std::wstring_view s, Font font, Color c, Align align = Align::Left);
     float textWidth(std::wstring_view s, Font font);
     void icon(HICON icon, Rect r);

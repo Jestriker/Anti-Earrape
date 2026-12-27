@@ -5,8 +5,16 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace ae {
+
+// Programs that have played sound on this PC and are still there, by when they
+// last did. Windows keeps this list for its volume mixer.
+struct SoundApp {
+    std::wstring exe, path;
+};
+std::vector<SoundApp> appsThatPlayed();
 
 // Names and icons of other programs, read from their files. Never opens the
 // running processes themselves.

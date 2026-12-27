@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Jestriker. Free for personal use only. See LICENSE.
 #pragma once
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -14,7 +15,15 @@ struct EngineSettings {
     Sensitivity sensitivity = Sensitivity::Balanced;
     double duckPercent = 5;                 // volume kept while lowered
     bool delay = false;                     // beta: play voice apps a little late, without the blasts
+    bool update = true;                     // install new versions by itself
+    bool setUp = false;                     // the first-start questions were answered
+    std::wstring output;                    // only guard this output, all if empty or not there
     std::map<std::wstring, Mode> modes;     // by lower-case program name
+    std::set<std::wstring> focus;           // only guard these programs, all if empty
+
+    Mode modeOf(const std::wstring& exe) const;
+    // Also takes a program into the ones to guard, if there is such a choice.
+    void setMode(const std::wstring& exe, Mode mode);
 
     bool operator==(const EngineSettings&) const = default;
 };
