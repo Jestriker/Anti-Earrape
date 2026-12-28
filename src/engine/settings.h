@@ -17,6 +17,7 @@ struct EngineSettings {
     bool delay = false;                     // beta: play voice apps a little late, without the blasts
     bool update = true;                     // install new versions by itself
     bool setUp = false;                     // the first-start questions were answered
+    bool inStartMenu = false;               // an entry was made there; if it is gone, the user removed it
     std::wstring output;                    // only guard this output, all if empty or not there
     std::map<std::wstring, Mode> modes;     // by lower-case program name
     std::set<std::wstring> focus;           // only guard these programs, all if empty

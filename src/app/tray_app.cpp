@@ -101,6 +101,8 @@ TrayApp::TrayApp(const Launch& launch) : launch_(launch), pulse_(launch) {
     } else if (!launch_.testing()) {
         refreshStartupPath();
     }
+    if (keepInStartMenu(launch_.startMenuPath(), settings_.inStartMenu) && !std::exchange(settings_.inStartMenu, true))
+        writeFileAtomic(launch_.settingsPath(), serializeSettings(settings_));
 
     allowDarkMenus();
     const int ids[] = {IDI_APP, IDI_ACTIVE, IDI_OFF};
@@ -463,21 +465,16 @@ void TrayApp::setStartup(bool on) {
 
 // ------------------------------------------------------------------ setup
 void TrayApp::openSetup() {
-    if (!setup_) setup_ = std::make_unique<Setup>(programs_, [this](const SetupAnswers* answers) { finishSetup(answers); });
+    if (!setup_) setup_ = std::make_unique<Setup>(programs_, [this] {
+        std::vector<SoundApp> apps;
+        for (auto& row : rows())
+            if (!row.path.empty() && isAppToChoose(row.exe)) apps.push_back({row.exe, row.path});
+        return apps;
+    }, [this](const SetupAnswers* answers) { finishSetup(answers); });
     if (setup_->isOpen()) return setup_->show();
-    // What plays right now, then what did before. Voice apps on top, and what
-    // was chosen last time above everything.
-    std::vector<SoundApp> apps;
-    for (auto& row : rows())
-        if (!row.path.empty()) apps.push_back({row.exe, row.path});
-    for (auto& app : appsThatPlayed())
-        if (std::ranges::none_of(apps, [&](auto& known) { return known.exe == app.exe; })) apps.push_back(std::move(app));
-    std::ranges::stable_sort(apps, std::greater{}, [&](const SoundApp& app) {
-        return 2 * int(settings_.focus.contains(app.exe)) + int(classify(app.exe) == Profile::Voice);
-    });
     setup_->open({.output = settings_.output, .focus = settings_.focus, .startsWithWindows = readStartup(),
                   .update = settings_.update, .delay = settings_.delay},
-                 connectedOutputs(), std::move(apps), protecting());
+                 connectedOutputs(), appsThatPlayed(), protecting());
 }
 
 void TrayApp::finishSetup(const SetupAnswers* answers) {
@@ -614,7 +611,13 @@ void TrayApp::takeEvents() {
     updateIcon();
 }
 
-std::vector<AppView> TrayApp::rows() const { return groupByProgram(engine_.view()); }
+std::vector<AppView> TrayApp::rows() {
+    if (const ULONGLONG now = GetTickCount64(); now >= lookAt_) {
+        running_ = runningApps([this](const std::wstring& exe) { return worthListing(exe, settings_); }, launch_.only);
+        lookAt_ = now + 2000;
+    }
+    return withRunning(groupByProgram(engine_.view()), running_, settings_);
+}
 
 PanelModel TrayApp::model() {
     PanelModel m;

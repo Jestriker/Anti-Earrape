@@ -110,6 +110,8 @@ private:
     double crestLimit() const;
     double ceiling() const;
     double floor() const;
+    double jump() const;
+    double shapedMs() const;
     double recent() const;
     bool learns() const { return t_.learns && exactTrusted_; }
     double releaseThreshold() const;

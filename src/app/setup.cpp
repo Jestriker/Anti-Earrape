@@ -17,9 +17,12 @@ namespace {
 constexpr wchar_t kClass[] = L"AntiEarrapeSetup";
 constexpr float kWidth = 480, kPad = 24, kHeader = 92, kList = 368, kFooter = 64, kRow = 46, kTallRow = 64;
 constexpr int kPages = 3;
+constexpr UINT_PTR kLookTimer = 1;
+constexpr UINT kLookMs = 2000;
 }  // namespace
 
-Setup::Setup(Programs& programs, std::function<void(const SetupAnswers*)> finished) : programs_(programs), finished_(std::move(finished)) {
+Setup::Setup(Programs& programs, std::function<std::vector<SoundApp>()> look, std::function<void(const SetupAnswers*)> finished)
+    : programs_(programs), look_(std::move(look)), finished_(std::move(finished)) {
     WNDCLASSEXW wc{sizeof wc};
     wc.lpfnWndProc = proc;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -44,7 +47,8 @@ void Setup::open(SetupAnswers answers, std::vector<Output> outputs, std::vector<
     protecting_ = protecting;
     answers_ = std::move(answers);
     outputs_ = std::move(outputs);
-    apps_ = std::move(apps);
+    apps_ = look_();  // what is there right now, then what was before
+    addNew(apps_, apps);
     page_ = Page::Output;
     scroll_ = 0;
     focus_ = hover_ = pressed_ = {};
@@ -54,6 +58,7 @@ void Setup::open(SetupAnswers answers, std::vector<Output> outputs, std::vector<
                     GetModuleHandleW(nullptr), this);
     if (!window_) return;
     canvas_ = std::make_unique<Canvas>();
+    SetTimer(window_, kLookTimer, kLookMs, nullptr);
     place();
     show();
 }
@@ -93,10 +98,26 @@ void Setup::turn(int step) {
     const int next = int(page_) + step;
     if (next >= kPages) return close(true);
     page_ = Page(std::max(next, 0));
+    if (page_ == Page::Apps) arrange();
     scroll_ = 0;
     focus_ = {};
     if (showFocus_) focus_.kind = Kind::Row;
     hover_ = {};
+    InvalidateRect(window_, nullptr, FALSE);
+}
+
+// Voice apps on top, and what is chosen above everything.
+void Setup::arrange() {
+    std::ranges::stable_sort(apps_, std::greater{}, [&](const SoundApp& app) {
+        return 2 * int(answers_.focus.contains(app.exe)) + int(classify(app.exe) == Profile::Voice);
+    });
+}
+
+// Somebody may start their voice app only now. With the mouse on the list it goes
+// to the end: if the rows moved, a click could hit the wrong one.
+void Setup::lookAgain() {
+    if (!addNew(apps_, look_())) return;
+    if (hover_.kind != Kind::Row && focus_.kind != Kind::Row) arrange();
     InvalidateRect(window_, nullptr, FALSE);
 }
 
@@ -193,6 +214,7 @@ LRESULT Setup::handle(UINT message, WPARAM w, LPARAM l) {
         }
         case WM_MOUSEWHEEL: scrollBy(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
         case WM_KEYDOWN: key(w); return 0;
+        case WM_TIMER: lookAgain(); return 0;
     }
     return DefWindowProcW(window_, message, w, l);
 }

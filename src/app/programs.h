@@ -3,18 +3,24 @@
 #pragma once
 #include <windows.h>
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "app/logic.h"
+
 namespace ae {
+
+// Some programs play sound, but nobody would call them an app they use.
+bool isAppToChoose(const std::wstring& exe);
 
 // Programs that have played sound on this PC and are still there, by when they
 // last did. Windows keeps this list for its volume mixer.
-struct SoundApp {
-    std::wstring exe, path;
-};
 std::vector<SoundApp> appsThatPlayed();
+
+// The programs running right now that are asked for, or only the one with this process id.
+std::vector<SoundApp> runningApps(const std::function<bool(const std::wstring& exe)>& wanted, DWORD only = 0);
 
 // Names and icons of other programs, read from their files. Never opens the
 // running processes themselves.

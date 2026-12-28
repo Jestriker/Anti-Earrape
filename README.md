@@ -19,7 +19,9 @@ If you move the app's slider yourself while it is turned down, your setting wins
 
 ## It learns
 
-Calls are not equally loud, so there is no fixed limit that works for everyone. Anti-Earrape remembers how loud each voice app usually is and keeps that between restarts. In the first minute it is careful. The longer it has listened, the earlier it steps in, also in a quiet call where a blast is far from the loudest sound your PC can make. A blast itself is not learned as normal, unless it goes on without a break for minutes. Then it counts as music.
+Calls are not equally loud, so there is no fixed limit that works for everyone. Anti-Earrape remembers how loud each voice app usually is and keeps that between restarts. In the first minute it only knows roughly what to expect. The longer it has listened, the better it can tell a blast from someone shouting or laughing, also in a quiet call where a blast is far from the loudest sound your PC can make. A blast itself is not learned as normal, unless it goes on without a break for minutes. Then it counts as music.
+
+Discord plays its pings and join sounds from a separate process, usually at another loudness than the call. Each process is learned on its own, so a ping is not judged by how quiet the call is.
 
 You can correct it. The panel and the tray menu have two buttons for that:
 
@@ -43,7 +45,7 @@ Windows remembers the volume of every app, so a crash at the wrong moment could 
 
 ## Install
 
-Download `Anti-Earrape.exe` from [Releases](https://github.com/Jestriker/Anti-Earrape/releases/latest), or [build it](#build-it-yourself). Put the file in a folder where it can stay, and run it. There is no installer and it does not need administrator rights.
+Download `Anti-Earrape.exe` from [Releases](https://github.com/Jestriker/Anti-Earrape/releases/latest), or [build it](#build-it-yourself). Put the file in a folder where it can stay, and run it. There is no installer and it does not need administrator rights. It adds itself to the Start menu, so you can find it again by typing "Anti-Earrape" in Windows search. If you delete that entry, it stays deleted.
 
 The first start asks three things: which output you listen on, which apps you use, and how it should run. You can guard everything, or pick your headphones and a few apps so that it only looks after those. Anything you did not pick is left alone. "Set up" on the panel opens the questions again.
 
@@ -61,7 +63,7 @@ It never goes online before you have answered the questions of the first start. 
 
 ### Remove it
 
-Switch off "Start with Windows", choose Exit from the tray menu, then delete the file and the folder `%LOCALAPPDATA%\Anti-Earrape`.
+Switch off "Start with Windows", choose Exit from the tray menu, then delete the file, its entry in the Start menu and the folder `%LOCALAPPDATA%\Anti-Earrape`.
 
 ## Settings
 
@@ -75,6 +77,8 @@ Switch off "Start with Windows", choose Exit from the tray menu, then delete the
 | Game | Games and unknown apps | only extreme noise, so gunfire and explosions stay |
 | Media | Browsers, music and video players | only extreme noise |
 | Leave alone | Apps you never want touched | nothing |
+
+The panel lists every app that has opened sound, and voice apps as soon as they are running. While it is open, the list is refreshed every second or two.
 
 The small line on each level bar marks where that app gets stopped. It moves as the app's normal loudness changes. Someone who just talks loudly is let through after about three seconds. A music bot that is much louder than the call is accepted after 12 seconds to two minutes, or at once if you press "That was no earrape".
 
@@ -127,7 +131,7 @@ Game and Media mode wait for a second or third 10 ms step, because a gunshot or 
 - **The first few milliseconds get through.** Windows mixes sound in 10 ms steps, and a new volume applies from the next step. You hear a short click where the blast would have been. For voice chat, [delay mode](#delay-mode-beta) closes that gap.
 - **It turns down the whole app.** Windows gets one mixed stream from Discord, so everyone in the call is quiet for that moment, not only the person screaming.
 - **It cannot reach apps that bypass the Windows mixer**, such as audio software using ASIO or exclusive mode.
-- **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment. So can a sharp full-volume ping, or a sudden shout in a quiet call. A few apps do not let Windows share their sound. In those, very loud music can stay down for longer.
+- **It can be wrong.** Very loud, heavily distorted talking or music can set it off for a moment, and so can a scream far above the rest of the call. A blast that is only a little louder than normal talking can get through, because a shout is just as loud. A few apps do not let Windows share their sound. In those, very loud music can stay down for longer.
 - **Screen readers cannot read the panel.** The tray menu has all the same controls and works with them.
 - **It is not certified hearing protection.** Keep your overall volume sensible.
 
@@ -135,7 +139,7 @@ It needs 64-bit Windows 10 version 2004 or newer. So far it has been tested on W
 
 ## Privacy
 
-No sound is recorded, saved or sent. It is measured in memory and thrown away. It writes these to `%LOCALAPPDATA%\Anti-Earrape`, and nothing else:
+No sound is recorded, saved or sent. It is measured in memory and thrown away. It writes these to `%LOCALAPPDATA%\Anti-Earrape`:
 
 - your settings
 - a short list of apps that played sound, with their volumes
@@ -143,11 +147,11 @@ No sound is recorded, saved or sent. It is measured in memory and thrown away. I
 - `history.txt`, which has the time, the app and the loudness of everything it caught or nearly caught
 - a new version, while it is waiting to be installed
 
-These are numbers and program names. They stay on your PC.
+These are numbers and program names. They stay on your PC. Outside that folder it only writes the "Start with Windows" entry, the one in the Start menu and, when it updates itself, the program file and the previous version next to it (`Anti-Earrape.exe.old`).
 
 The only thing it uses the internet for is [updates](#updates). It asks GitHub for the newest version and says nothing about you or your PC except the version it runs, though GitHub sees your IP address like any website does. With "Update by itself" switched off it only goes online when you choose "Check for a new version".
 
-The app does not inject anything into other programs and does not open their processes. It uses the same Windows interface as the volume mixer.
+The app does not inject anything into other programs or look into them. It uses the same Windows interface as the volume mixer, and asks Windows for the names of running programs so that it can list your voice apps.
 
 ## Build it yourself
 

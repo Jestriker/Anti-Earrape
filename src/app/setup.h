@@ -26,8 +26,9 @@ struct SetupAnswers {
 // the tray menu has all of them too.
 class Setup {
 public:
-    // `finished` gets nothing if the window was closed without an answer.
-    Setup(Programs& programs, std::function<void(const SetupAnswers*)> finished);
+    // `look` finds the apps that are there right now. `finished` gets nothing if
+    // the window was closed without an answer.
+    Setup(Programs& programs, std::function<std::vector<SoundApp>()> look, std::function<void(const SetupAnswers*)> finished);
     ~Setup();
     void open(SetupAnswers answers, std::vector<Output> outputs, std::vector<SoundApp> apps, bool protecting);
     void show();  // brings it back to the front
@@ -56,6 +57,8 @@ private:
     void place();
     void close(bool done);
     void turn(int step);
+    void arrange();
+    void lookAgain();
     std::vector<Row> rows() const;
     float rowHeight() const;
     int visibleRows() const;
@@ -68,6 +71,7 @@ private:
     void drawRow(const Theme&, const Row&, Rect, bool hovered);
 
     Programs& programs_;
+    std::function<std::vector<SoundApp>()> look_;
     std::function<void(const SetupAnswers*)> finished_;
     HWND window_ = nullptr;
     std::unique_ptr<Canvas> canvas_;

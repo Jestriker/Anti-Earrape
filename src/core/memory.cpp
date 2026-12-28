@@ -13,9 +13,11 @@ constexpr double kMostMs = 300'000;    // older sound counts less and less
 constexpr double kStoredMs = 120'000;  // after a restart, what is new counts more
 constexpr double kUnsureMs = 10'000;   // half convinced after this much sound
 constexpr double kLoudPart = 0.10;
+constexpr double kTellMs = 5'000, kAlikeDb = 5;  // to tell whether two sounds are alike
 constexpr double kMostBias = 12, kMostCrest = 6;
 constexpr size_t kMostPrograms = 300;
-constexpr std::string_view kHeader = "anti-earrape-learned 1";
+constexpr std::string_view kHeader = "anti-earrape-learned 2";
+constexpr std::string_view kOldHeader = "anti-earrape-learned 1";  // 1.2.0, which stopped things much earlier
 }  // namespace
 
 void Memory::hear(double levelDb, double ms) {
@@ -42,8 +44,7 @@ void Memory::forgetAbove(double levelDb) {
     }
 }
 
-double Memory::normalDb(double assumedDb) const {
-    if (total_ <= 0) return assumedDb;
+double Memory::loudLevel() const {
     double above = 0, level = kQuietest;
     for (int i = kLevels - 1; i >= 0; --i) {
         const double here = ms_[size_t(i)];
@@ -53,7 +54,15 @@ double Memory::normalDb(double assumedDb) const {
         }
         above += here;
     }
-    return assumedDb + (level - assumedDb) * sure();
+    return level;
+}
+
+double Memory::normalDb(double assumedDb) const {
+    return total_ <= 0 ? assumedDb : assumedDb + (loudLevel() - assumedDb) * sure();
+}
+
+bool Memory::resembles(const Memory& known) const {
+    return total_ >= kTellMs && known.total_ > 0 && std::fabs(loudLevel() - known.loudLevel()) <= kAlikeDb;
 }
 
 double Memory::sure() const { return total_ / (total_ + kUnsureMs); }
@@ -79,7 +88,8 @@ std::map<std::wstring, Memory> parseMemories(std::string_view text) {
         if (line.ends_with('\r')) line.remove_suffix(1);
         return line;
     };
-    if (nextLine() != kHeader) return out;
+    const std::string_view header = nextLine();
+    if (header != kHeader && header != kOldHeader) return out;
     while (!text.empty() && out.size() < kMostPrograms) {
         std::string_view line = nextLine();
         const auto word = [&] {
@@ -112,6 +122,7 @@ std::map<std::wstring, Memory> parseMemories(std::string_view text) {
         m.crestDb = number(-kMostCrest, kMostCrest);
         for (float& ms : m.ms_) m.total_ += ms = float(number(0, 1e6) * 10);
         if (!good || exe.empty() || !line.empty()) continue;
+        if (header == kOldHeader) m.biasDb = m.crestDb = 0;  // that was said about other stops than today's
         if (m.total_ > kStoredMs) {
             const double keep = kStoredMs / m.total_;
             m.total_ = 0;

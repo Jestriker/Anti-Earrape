@@ -27,7 +27,10 @@ constexpr double kPeriodicMs = 200, kViewingMs = 50;
 constexpr double kHeardDb = -45;  // a meter above this means the app is making sound
 constexpr int kEchoesNeeded = 6;
 constexpr double kMetersSettleMs = 250;  // a meter holds its peaks, and a recorder hears everything a little late
-constexpr double kRescanMs = 30000;
+// Windows tells us about new sounds. This is in case it does not, and takes some 8 ms of CPU.
+constexpr double kViewingRescanMs = 1000, kPlayingRescanMs = 10000, kIdleRescanMs = 20000;
+constexpr double kUnlikeDb = 6;   // a new process may be this much louder than what is known of its program
+constexpr double kAssumedDb = -20;  // and of a program that was hardly heard, this is assumed
 constexpr double kTapLingerMs = 5000, kTapRetryMs = 60000;
 constexpr double kNever = 1e18;
 constexpr size_t kMaxPending = 200;
@@ -47,16 +50,25 @@ constexpr double kBeatMs = 250;
 constexpr double kAnswerMs = 600000;        // a catch longer ago than this is not what the user means
 constexpr double kTellAboveDb = 8, kTellPauseMs = 10000;  // what is worth a line in the history
 
+// `memory`, with what the user has said about the program according to `by`.
+Memory told(Memory memory, const Memory& by) {
+    memory.biasDb = by.biasDb;
+    memory.crestDb = by.crestDb;
+    return memory;
+}
+
 bool differs(float a, float b) { return std::fabs(a - b) > kSameVolume; }
 
 // The session identifier looks like
 //   {endpoint}|\Device\HarddiskVolume2\Path\App.exe%b{group}
-// which gives the program without having to open its process.
-std::wstring programPath(const std::wstring& id) {
+// which gives the program without having to open its process. Only a session
+// that several processes may use has "#" there, whoever it belongs to.
+std::wstring programPath(const std::wstring& id, DWORD pid) {
     const auto bar = id.find(L'|');
     if (bar == id.npos) return {};
     const auto end = id.find(L"%b", bar);
-    return id.substr(bar + 1, end == id.npos ? end : end - bar - 1);
+    const std::wstring path = id.substr(bar + 1, end == id.npos ? end : end - bar - 1);
+    return path == L"#" ? programOf(pid) : path;
 }
 
 bool isFloat(const WAVEFORMATEX* f) {
@@ -144,6 +156,9 @@ struct App {
 
     double caughtAt = -1e9;        // when the last catch ended
     double missedAt = -1e9;        // when something was last reported as let through
+    double assumedDb = 0;          // its normal loudness going by the program's last process, 0 if there was none
+    bool taught = false;           // the user has said something about this process
+    std::optional<Memory> asked;   // the relay was told, and this is what it knew before
 
     State state() const { return held ? relayState : detector.state(); }
     const Memory& memory() const { return held ? relayMemory : detector.memory(); }
@@ -256,7 +271,7 @@ private:
         connect();
         SetEvent(ready);
 
-        double nextPeriodic = 0, nextRescan = nowMs() + kRescanMs;
+        double nextPeriodic = 0, rescannedAt = nowMs();
         while (!stop_) {
             const double before = std::exchange(now_, nowMs());
             slept_ = now_ - before > kSleptMs;
@@ -277,8 +292,8 @@ private:
                 nextPeriodic = now_ + (viewing_ ? kViewingMs : kPeriodicMs);
                 periodic();
             }
-            if (now_ >= nextRescan || now_ >= rebuildAt_) {
-                nextRescan = now_ + kRescanMs;
+            if (now_ - rescannedAt >= rescanEvery() || now_ >= rebuildAt_) {
+                rescannedAt = now_;
                 refreshDevices();
             }
             manageStreams();
@@ -304,6 +319,8 @@ private:
         if (SUCCEEDED(com)) CoUninitialize();
     }
 
+    double rescanEvery() const { return viewing_ ? kViewingRescanMs : playing_ ? kPlayingRescanMs : kIdleRescanMs; }
+
     void wait() {
         HANDLE handles[MAXIMUM_WAIT_OBJECTS];
         DWORD n = 0;
@@ -322,7 +339,7 @@ private:
             recording |= app->recorder && now_ - app->lastPlaying < 1000;
             relaying |= app->relay != nullptr;
         }
-        DWORD timeout = DWORD(kRescanMs);
+        DWORD timeout = DWORD(rescanEvery());
         if (polling) {  // no capture on this device: look at the meters on a timer
             if (!timer_)
                 timer_ = Handle(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
@@ -332,7 +349,7 @@ private:
             timeout = 10;
         } else if (lowered) {
             timeout = DWORD(kPassMs);
-        } else if (running || lowered_ || playing_) {  // the last two: periodic() has yet to report that it is over
+        } else if (running || lowered_ || playing_ || changed_) {  // the last three: periodic() has yet to report it
             timeout = DWORD(viewing_ ? kViewingMs : kPeriodicMs);
         } else if (recording) {
             timeout = 1000;  // in case it starts to play something itself
@@ -358,7 +375,13 @@ private:
         }
         for (const Answer answer : answers) learnFrom(answer);
         if (forget_.exchange(false)) {
-            for (auto& [pid, app] : apps_) setMemory(*app, {});
+            for (auto& [pid, app] : apps_) {
+                app->assumedDb = 0;
+                app->taught = false;
+                app->asked.reset();
+                configure(*app);
+                setMemory(*app, {});
+            }
             std::lock_guard lock(mutex_);
             learned_.clear();
         }
@@ -532,17 +555,23 @@ private:
         if (!app) {
             app = std::make_unique<App>();
             app->pid = s->pid;
-            app->path = programPath(id);
+            app->path = programPath(id, s->pid);
             app->exe = normalizeExe(app->path);
+            const auto known = learned_.find(app->exe);
+            const Memory memory = known == learned_.end() ? Memory{} : known->second.memory;
+            // This may be a call, or the app's own chimes. Until that is clear the memory is only a
+            // hint, and only once its own samples are read: a ping out of silence is over by then.
+            // So setMemory() comes first, or the hint would count from the first moment.
+            if (memory.heardMs() > 0) app->assumedDb = memory.normalDb(kAssumedDb) + kUnlikeDb;
+            app->detector.setMemory(told({}, memory));
             configure(*app);
-            if (const auto known = learned_.find(app->exe); known != learned_.end()) app->detector.setMemory(known->second.memory);
             isNew = true;
         }
         if (s->active) app->lastPlaying = now_;
         Session& added = *s;
         sessions_.emplace(added.key, std::move(s));
         applyGain(*app);  // the app may be lowered right now
-        journalDirty_ = true;
+        journalDirty_ = changed_ = true;
         if (isNew)
             for (auto& [pid, other] : apps_)
                 if (other->held && sharesSound(*other)) dropRelay(*other, true);
@@ -581,6 +610,7 @@ private:
     }
 
     void forget(uint64_t key) {
+        changed_ = true;
         const auto it = sessions_.find(key);
         if (it == sessions_.end()) return;
         const std::unique_ptr<Session> s = std::move(it->second);
@@ -601,9 +631,7 @@ private:
                 report(*app->second);
                 keepLearned(*app->second);
                 closeTap(*app->second);
-                const std::wstring exe = app->second->exe;
                 apps_.erase(app);
-                passOn(exe, s->pid);
             }
         }
     }
@@ -684,9 +712,11 @@ private:
 
     // ------------------------------------------------------------ apps
     void configure(App& app) {
+        changed_ = true;
         app.mode = settings_.modeOf(app.exe);
         Tuning t = makeTuning(resolve(app.mode, app.exe), settings_.sensitivity);
         t.duckGain = std::clamp(settings_.duckPercent, 1.0, 50.0) / 100;
+        t.initialBaselineDb = std::min(t.initialBaselineDb, app.assumedDb);
         if (app.relay && !wantsRelay(app)) dropRelay(app);
         if (app.relay) app.relay->setTuning(t);
         app.detector.setTuning(t);
@@ -748,22 +778,38 @@ private:
         DWORD pid = 0;
     };
 
-    // Discord runs as several processes. The one that heard the most knows best.
-    void keepLearned(const App& app, bool taught = false) {
+    // Discord plays a call from one process and its own sounds from another. One
+    // memory is kept per program: of the process that heard the most, or of the
+    // next one that sounds like it.
+    void keepLearned(App& app) {
         std::lock_guard lock(mutex_);
         const auto known = learned_.find(app.exe);
         if (app.exe.empty() || (known == learned_.end() && app.memory() == Memory{})) return;
         Known& k = known == learned_.end() ? learned_[app.exe] : known->second;
-        const bool heir = !apps_.contains(k.pid) && app.heardMs() > 0;  // the one it is from has ended
-        if (taught || k.pid == app.pid || heir || app.heardMs() > k.heardMs) k = {app.memory(), app.heardMs(), app.pid};
+        const bool ended = !apps_.contains(k.pid);  // the process it is from
+        if (k.pid != app.pid && ended && !app.taught && app.memory().resembles(k.memory) && app.heardMs() < k.memory.heardMs()) {
+            setMemory(app, told(k.memory, app.memory()));
+        } else if (k.pid != app.pid && app.heardMs() <= (ended ? k.memory.heardMs() : k.heardMs)) {
+            return;
+        }
+        k = {app.memory(), app.heardMs(), app.pid};
     }
 
-    // Once the process that knew best has ended, the others of its program go on from there.
-    void passOn(const std::wstring& exe, DWORD ended) {
-        const auto known = learned_.find(exe);
-        if (known == learned_.end() || known->second.pid != ended) return;
+    // What the user said counts for the whole program.
+    void tellOthers(const App& app) {
+        if (app.exe.empty()) return;
         for (auto& [pid, other] : apps_)
-            if (other->exe == exe) setMemory(*other, known->second.memory);
+            if (other.get() != &app && other->exe == app.exe) setMemory(*other, told(other->memory(), app.memory()));
+        std::lock_guard lock(mutex_);
+        if (Known& k = learned_[app.exe]; k.pid == app.pid || k.memory == Memory{}) k = {app.memory(), app.heardMs(), app.pid};
+        else k.memory = told(k.memory, app.memory());
+    }
+
+    // A relay takes the user's word a moment later.
+    void passAnswerOn(App& app) {
+        if (!app.asked || told(*app.asked, app.memory()) == *app.asked) return;
+        app.asked.reset();
+        tellOthers(app);
     }
 
     void setMemory(App& app, const Memory& memory) {
@@ -790,19 +836,14 @@ private:
         }
         if (best) {
             best->caughtAt = -1e9;
+            best->taught = true;
             if (best->held) {
+                best->asked = best->relayMemory;
                 best->relay->teach(answer, true);
             } else {
                 best->detector.teach(now_, answer);
                 applyGain(*best);
-                keepLearned(*best, true);
-                for (auto& [pid, other] : apps_) {
-                    if (other.get() == best || other->exe != best->exe) continue;
-                    Memory memory = other->memory();
-                    memory.biasDb = best->memory().biasDb;
-                    memory.crestDb = best->memory().crestDb;
-                    setMemory(*other, memory);
-                }
+                tellOthers(*best);
             }
         }
         if (options_.onTaught) options_.onTaught(answer, best ? best->exe : L"", best ? best->path : L"");
@@ -869,6 +910,7 @@ private:
         app.relayThresholdDb = status.thresholdDb;
         app.relayMemory = status.memory;
         app.relayHeardMs = status.heardMs;
+        if (status.memory.heardMs() > 0) passAnswerOn(app);
         app.relayMissed = status.missed;
         app.levelDb = status.levelDb;
         app.relayPeakDb = std::max(app.relayPeakDb, status.peakDb);
@@ -925,6 +967,8 @@ private:
         app.relayRetryAt = std::max(app.relayRetryAt, now_ + (failed ? app.relayPause : kAfterUserMs));
         if (failed) app.relayPause *= 2;
         if (!std::exchange(app.held, false)) return;
+        passAnswerOn(app);
+        app.asked.reset();
         // The user may have moved more than one entry of the app at once.
         eachSession(app, [&](Session& s) { adoptWhileHeld(s, currentVolume(s.volume.Get(), s.applied)); });
         applyGain(app);
@@ -1272,6 +1316,7 @@ private:
                             now_ - app->lastPlaying < 1000, app->levelDb,
                             app->held ? app->relayThresholdDb : app->detector.threshold(), app->held});
         playing_ = std::ranges::any_of(view, &AppView::playing);
+        changed_ = false;
         std::lock_guard lock(mutex_);
         view_ = std::move(view);
     }
@@ -1322,6 +1367,7 @@ private:
     bool journalDirty_ = true;
     double rebuildAt_ = kNever;
     bool playing_ = false;  // as last published
+    bool changed_ = false;  // an app has come, gone or got other settings since then
     bool lowered_ = false;
     bool holding_ = false;  // what the guard was told
     double nextBeat_ = 0;

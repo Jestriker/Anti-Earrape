@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(AntiEarrape VERSION 1.2.0 LANGUAGES CXX RC)
+project(AntiEarrape VERSION 1.2.1 LANGUAGES CXX RC)
 
 if(NOT MSVC)
   message(FATAL_ERROR "Build with MSVC (Visual Studio 2022 or its Build Tools).")
@@ -50,8 +50,8 @@ add_executable(e2e EXCLUDE_FROM_ALL tests/e2e.cpp)
 target_link_libraries(e2e PRIVATE ae_engine advapi32 user32 winmm)
 
 enable_testing()
-add_executable(unit tests/unit.cpp)
-target_link_libraries(unit PRIVATE ae_logic)
-foreach(group levels policy detector delay learns memory journal app)
+add_executable(unit tests/unit.cpp src/app/startup.cpp src/app/programs.cpp)
+target_link_libraries(unit PRIVATE ae_logic advapi32 shell32 user32 version)
+foreach(group levels policy detector delay learns memory journal app search)
   add_test(NAME ${group} COMMAND unit ${group})
 endforeach()

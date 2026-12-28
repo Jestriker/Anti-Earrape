@@ -88,10 +88,33 @@ std::vector<AppView> groupByProgram(std::vector<AppView> apps) {
     return out;
 }
 
+bool worthListing(const std::wstring& exe, const EngineSettings& settings) {
+    if (settings.focus.contains(exe) || settings.modes.contains(exe)) return true;
+    for (const auto helper : {L"helper", L"setup", L"install", L"update", L"crash", L"autostart"})
+        if (exe.find(helper) != exe.npos) return false;
+    return classify(exe) == Profile::Voice;
+}
+
+std::vector<AppView> withRunning(std::vector<AppView> rows, const std::vector<SoundApp>& running, const EngineSettings& settings) {
+    for (auto& app : running) {
+        if (std::ranges::find(rows, app.exe, &AppView::exe) != rows.end()) continue;
+        const Mode mode = settings.modeOf(app.exe);
+        rows.push_back({.exe = app.exe, .path = app.path, .mode = mode, .profile = resolve(mode, app.exe), .unheard = true});
+    }
+    return rows;
+}
+
+bool addNew(std::vector<SoundApp>& apps, const std::vector<SoundApp>& more) {
+    const size_t before = apps.size();
+    for (auto& app : more)
+        if (std::ranges::find(apps, app.exe, &SoundApp::exe) == apps.end()) apps.push_back(app);
+    return apps.size() != before;
+}
+
 std::wstring rowNote(const AppView& row, double duckPercent, int caught) {
     if (row.state == State::Muted) return L"Silenced";
     if (row.state == State::Ducked) return std::format(L"Held at {:.3g} %", duckPercent);
-    std::wstring note = row.delayed ? L"Delayed" : L"";
+    std::wstring note = row.delayed ? L"Delayed" : row.unheard ? L"Nothing heard yet" : L"";
     if (caught > 0) note += std::format(L"{}aught {}", note.empty() ? L"C" : L", c", caught);
     return note;
 }
@@ -108,9 +131,11 @@ std::wstring taughtText(Answer answer, const std::wstring& program) {
 }
 
 std::string historyLine(const std::string& time, const CatchEvent& e, const std::string& what) {
-    if (e.durationMs <= 0) return std::format("{}  {:<20} {}\n", time, toUtf8(e.exe), what);  // something the user said
-    return std::format("{}  {:<20} {:<12} {:+5.1f} dB over normal, {:.1f} dB, peaks {:.1f} dB, {:.1f} s{}\n", time, toUtf8(e.exe), what, e.overDb,
-                       e.levelDb, e.crestDb, e.durationMs / 1000, e.muted ? ", silenced" : "");
+    if (e.durationMs <= 0 && e.overDb <= 0) return std::format("{}  {:<20} {}\n", time, toUtf8(e.exe), what);  // something the user said
+    std::string line = std::format("{}  {:<20} {:<12} {:+5.1f} dB over normal, {:.1f} dB, peaks {:.1f} dB", time, toUtf8(e.exe), what, e.overDb,
+                                   e.levelDb, e.crestDb);
+    if (e.durationMs > 0) line += std::format(", {:.1f} s{}", e.durationMs / 1000, e.muted ? ", silenced" : "");
+    return line + "\n";
 }
 
 std::wstring agoText(double ms) {

@@ -67,8 +67,8 @@ Tuning makeTuning(Profile profile, Sensitivity sensitivity) {
             t.learns = false;
             break;
     }
-    if (sensitivity == Sensitivity::Relaxed) { t.jumpDb += 3; t.shapedJumpDb += 3; t.floorDb += 3; t.knownFloorDb += 3; t.ceilDb += 2; }
-    if (sensitivity == Sensitivity::Strict) { t.jumpDb -= 3; t.shapedJumpDb -= 2; t.floorDb -= 4; t.knownFloorDb -= 4; t.ceilDb -= 3; }
+    if (sensitivity == Sensitivity::Relaxed) { t.jumpDb += 3; t.knownJumpDb += 3; t.shapedJumpDb += 3; t.shapedMs += 250; t.floorDb += 3; t.knownFloorDb += 3; t.ceilDb += 2; }
+    if (sensitivity == Sensitivity::Strict) { t.jumpDb -= 3; t.knownJumpDb -= 3; t.shapedJumpDb -= 2; t.shapedMs -= 200; t.floorDb -= 4; t.knownFloorDb -= 4; t.ceilDb -= 3; }
     return t;
 }
 

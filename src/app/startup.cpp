@@ -3,11 +3,13 @@
 #include "app/startup.h"
 
 #include <windows.h>
+#include <shlobj.h>
 
 #include <string>
 #include <vector>
 
 #include "app/logic.h"
+#include "engine/win.h"
 
 namespace ae {
 
@@ -16,11 +18,12 @@ constexpr wchar_t kName[] = L"Anti-Earrape";
 constexpr wchar_t kRun[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t kApproved[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
-std::wstring command() {
+std::wstring thisExe() {
     std::wstring path(32768, L'\0');
     path.resize(GetModuleFileNameW(nullptr, path.data(), DWORD(path.size())));
-    return L"\"" + path + L"\" --startup";
+    return path;
 }
+std::wstring command() { return L"\"" + thisExe() + L"\" --startup"; }
 
 std::wstring registered() {
     DWORD bytes = 0;
@@ -56,6 +59,22 @@ void refreshStartupPath() {
     if (value.empty() || value == command()) return;
     const auto now = command();
     RegSetKeyValueW(HKEY_CURRENT_USER, kRun, kName, REG_SZ, now.c_str(), DWORD((now.size() + 1) * sizeof(wchar_t)));
+}
+
+bool keepInStartMenu(const std::wstring& link, bool wasThere) {
+    if (link.empty()) return false;
+    const bool exists = GetFileAttributesW(link.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (wasThere && !exists) return true;
+    ComPtr<IShellLinkW> entry;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&entry))) || FAILED(entry.As(&file))) return false;
+    const std::wstring exe = thisExe();
+    if (exists && SUCCEEDED(file->Load(link.c_str(), STGM_READ))) {
+        wchar_t target[MAX_PATH] = {};
+        if (SUCCEEDED(entry->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH)) && _wcsicmp(target, exe.c_str()) == 0) return true;
+    }
+    return SUCCEEDED(entry->SetPath(exe.c_str())) && SUCCEEDED(entry->SetDescription(L"Turns down sudden loud blasts in voice chat")) &&
+           SUCCEEDED(file->Save(link.c_str(), TRUE));
 }
 
 }  // namespace ae

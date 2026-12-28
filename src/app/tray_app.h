@@ -63,7 +63,7 @@ private:
     void notify(const std::wstring& text);
 
     PanelModel model();
-    std::vector<AppView> rows() const;
+    std::vector<AppView> rows();
 
     Launch launch_;
     Pulse pulse_;   // before the guard, which listens to it
@@ -96,6 +96,8 @@ private:
     std::string learnedText_;         // as it is on disk
     std::wstring taught_;
     ULONGLONG taughtUntil_ = 0;
+    std::vector<SoundApp> running_;  // looked for now and then while somebody is looking
+    ULONGLONG lookAt_ = 0;
     std::map<std::wstring, int> catches_;
     std::wstring lastName_, lastTime_;
     ULONGLONG lastAt_ = 0;

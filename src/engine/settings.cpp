@@ -36,6 +36,7 @@ std::string serializeSettings(const EngineSettings& s) {
     if (s.delay) out += "delay = 1\n";
     if (!s.update) out += "update = 0\n";
     if (s.setUp) out += "setup = 1\n";
+    if (s.inStartMenu) out += "startmenu = 1\n";
     if (!s.output.empty()) out += std::format("output = {}\n", toUtf8(s.output));
     for (auto& [exe, mode] : s.modes)
         if (mode != Mode::Auto) out += std::format("{}{} = {}\n", kModePrefix, toUtf8(exe), modeName(mode));
@@ -66,6 +67,8 @@ EngineSettings parseSettings(std::string_view text) {
             s.update = value != "0";
         } else if (key == "setup") {
             s.setUp = value == "1";
+        } else if (key == "startmenu") {
+            s.inStartMenu = value == "1";
         } else if (key == "output") {
             s.output = toWide(value);
         } else if (key.starts_with(kFocusPrefix) && key.size() > kFocusPrefix.size()) {

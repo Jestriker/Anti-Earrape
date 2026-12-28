@@ -34,6 +34,17 @@ private:
     HANDLE h_ = nullptr;
 };
 
+// The file a process was started from, as \Device\HarddiskVolume2\Path\App.exe.
+// Empty if Windows does not say. Asks Windows only: the process itself is not touched.
+inline std::wstring programOf(DWORD pid) {
+    const Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    DWORD length = 32768;  // the longest path there is
+    std::wstring path(length, L'\0');
+    if (!process || !QueryFullProcessImageNameW(process.get(), PROCESS_NAME_NATIVE, path.data(), &length)) length = 0;
+    path.resize(length);
+    return path;
+}
+
 inline double nowMs() {
     static const double scale = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0 / double(f.QuadPart); }();
     LARGE_INTEGER c;

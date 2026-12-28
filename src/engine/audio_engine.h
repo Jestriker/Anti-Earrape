@@ -36,6 +36,7 @@ struct AppView {
     double levelDb = -200;      // current loudness before our gain
     double thresholdDb = 0;
     bool delayed = false;       // heard through a relay
+    bool unheard = false;       // runs, but has not opened any sound yet
 };
 
 struct EngineOptions {

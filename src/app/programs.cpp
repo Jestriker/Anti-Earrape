@@ -4,12 +4,14 @@
 
 #include <shellapi.h>
 #include <shlobj.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <format>
 #include <vector>
 
 #include "core/policy.h"
+#include "engine/win.h"
 
 namespace ae {
 
@@ -44,12 +46,15 @@ std::wstring description(const std::wstring& file) {
 }
 }  // namespace
 
-std::vector<SoundApp> appsThatPlayed() {
-    constexpr wchar_t kList[] = L"Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
-    // They play sound, but nobody would call them an app they use.
+bool isAppToChoose(const std::wstring& exe) {
     constexpr const wchar_t* kNot[] = {L"anti-earrape.exe", L"systemsettings.exe", L"explorer.exe", L"powershell.exe", L"pwsh.exe", L"cmd.exe",
                                        L"conhost.exe", L"windowsterminal.exe", L"rundll32.exe", L"svchost.exe", L"audiodg.exe", L"nvcontainer.exe",
                                        L"nvidia overlay.exe", L"shellexperiencehost.exe", L"searchhost.exe", L"mstsc.exe"};
+    return std::ranges::find(kNot, exe) == std::end(kNot);
+}
+
+std::vector<SoundApp> appsThatPlayed() {
+    constexpr wchar_t kList[] = L"Software\\Microsoft\\Internet Explorer\\LowRegistry\\Audio\\PolicyConfig\\PropertyStore";
     struct Found {
         SoundApp app;
         ULONGLONG at = 0;
@@ -73,7 +78,7 @@ std::vector<SoundApp> appsThatPlayed() {
         SoundApp app;
         app.path = text.substr(bar + 1, end - bar - 1);
         app.exe = normalizeExe(app.path);
-        if (std::ranges::find(kNot, app.exe) != std::end(kNot)) continue;
+        if (!isAppToChoose(app.exe)) continue;
         const std::wstring file = drivePath(app.path);
         if (file.empty() || GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
         if (_wcsnicmp(file.c_str(), temporary.c_str(), temporary.size()) == 0) continue;
@@ -88,6 +93,20 @@ std::vector<SoundApp> appsThatPlayed() {
     std::ranges::stable_sort(found, [](auto& a, auto& b) { return a.at > b.at; });
     std::vector<SoundApp> out;
     for (auto& f : found) out.push_back(std::move(f.app));
+    return out;
+}
+
+std::vector<SoundApp> runningApps(const std::function<bool(const std::wstring& exe)>& wanted, DWORD only) {
+    std::vector<SoundApp> out;
+    const Handle list(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W e{sizeof e};
+    for (BOOL ok = list && Process32FirstW(list.get(), &e); ok; ok = Process32NextW(list.get(), &e)) {
+        if (only && e.th32ProcessID != only) continue;
+        SoundApp app{normalizeExe(e.szExeFile), {}};
+        if (!wanted(app.exe) || std::ranges::find(out, app.exe, &SoundApp::exe) != out.end()) continue;
+        app.path = programOf(e.th32ProcessID);
+        if (!app.path.empty()) out.push_back(std::move(app));  // or it is another user's
+    }
     return out;
 }
 

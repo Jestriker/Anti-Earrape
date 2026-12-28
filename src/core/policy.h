@@ -30,8 +30,10 @@ struct Tuning {
     // that and by what was learned about them. Mastered music looks like a
     // blast: in games and players only loudness counts.
     bool learns = true;
-    double knownFloorDb = -32;      // the floor once it is known how loud the app normally is
-    double shapedJumpDb = 7;        // like jumpDb, for sound with the shape of a blast
+    double knownFloorDb = -22;      // the floor once it is known how loud the app normally is
+    double knownJumpDb = 15;        // and jumpDb: somebody who shouts or laughs is 12 dB louder, a blast 20
+    double shapedJumpDb = 10;       // like knownJumpDb, for sound with the shape of a blast
+    double shapedMs = 450;          // that goes on for this long: a ping fades away in less
     double crestDb = 5.5;           // peaks no further above the average than this: squashed
     double acceptMs = 3000;         // a clean voice that was held this long is the app's new normal
 };

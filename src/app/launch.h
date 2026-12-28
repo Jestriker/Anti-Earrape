@@ -32,6 +32,7 @@ struct Launch {
     std::wstring settingsPath() const { return folder() + L"\\settings.ini"; }
     std::wstring learnedPath() const { return folder() + L"\\learned.txt"; }
     std::wstring historyPath() const { return folder() + L"\\history.txt"; }
+    std::wstring startMenuPath() const;  // of the entry there
     std::wstring updateFolder() const { return folder() + L"\\update"; }
     std::wstring instanceName() const;  // same for all copies that share a folder
 };

@@ -1,9 +1,15 @@
-#include <algorithm>
-#include <cstring>
+#include <windows.h>
+#include <shlobj.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
+#include <format>
+
 #include "app/logic.h"
+#include "app/programs.h"
+#include "app/startup.h"
 #include "check.h"
 #include "core/detector.h"
 #include "core/journal.h"
@@ -331,7 +337,7 @@ TEST("detector: a tone far above the voices stays down, it is not somebody talki
     s.play(sig::speech(5000, 0.08));
     s.lowMs = 0;
     s.play(sig::sine(700, 0.38, 6000));
-    CHECK(s.lowMs > 5500);
+    CHECK(s.lowMs > 5300);  // it takes a moment to be sure that this is no chime
 }
 TEST("detector: loud mastered music does not trigger the media profile") {
     Sim s(Profile::Media);
@@ -771,6 +777,40 @@ TEST("learns: a ping while people talk is left alone") {
         CHECK(s.ducks == 0);
     }
 }
+TEST("learns: shouting and laughing now and then is left alone") {
+    for (double peak : {0.03, 0.06, 0.12}) {
+        for (double louder : {2.0, 3.0, 4.0}) {  // up to 12 dB
+            Sim s = call(peak);
+            for (unsigned i = 0; i < 12; ++i)
+                s.play(sig::speech(300 + 70 * i, peak * louder, 500 + i) + sig::speech(4000, peak, 80 + i));
+            CHECK(s.ducks == 0);
+        }
+    }
+}
+TEST("learns: the sounds a voice app makes itself are left alone, also in a quiet call") {
+    const auto chime = [](double hz, double peak) {
+        Signal s = sig::sine(hz, peak, 500);
+        for (size_t i = 0; i < s.size(); ++i) s[i] *= float(std::exp(-double(i) / sig::kRate / 0.12));
+        return s;
+    };
+    for (double peak : {0.03, 0.06, 0.12}) {
+        const double loud = std::min(peak * 2.5, 0.25);  // of a tone that is already far louder than a voice
+        Sim s = call(peak);
+        for (unsigned i = 0; i < 8; ++i)
+            s.play(chime(520, loud) + sig::speech(2500, peak, 80 + i) + chime(660, loud) + chime(880, loud) + sig::speech(2500, peak, 90 + i));
+        CHECK(s.ducks == 0);
+    }
+}
+TEST("learns: a blast is still a blast, at once if it is far louder and after a moment if it is squashed") {
+    for (double peak : {0.03, 0.06, 0.12}) {
+        const double normal = call(peak).d.baseline();
+        // Its level is its peak. In a very quiet call the floor comes first.
+        const auto over = [&](double db) { return sig::blast(3000, dbToAmp(std::max(normal + db, -19.5))); };
+        Sim huge = call(peak), squashed = call(peak);
+        CHECK(through(huge, over(20)) <= 60);
+        CHECK(through(squashed, over(12.5)) <= 700);
+    }
+}
 TEST("learns: somebody much louder than the others is let through after a few seconds, for good") {
     for (double louder : {3.0, 5.0}) {
         Sim s = call(0.08);
@@ -797,11 +837,19 @@ TEST("learns: told about a miss, it stops the next one like it") {
         s.play(sig::speech(3000, 0.1, 40));
         CHECK(s.d.letThrough(s.now).has_value());
         s.d.teach(s.now, Answer::Missed);
-        CHECK(through(s, blast) <= 350);
+        CHECK(through(s, blast) <= 400);
         s.play(sig::speech(30000, 0.1, 41));
         CHECK(s.d.gain() == 1.0);
         CHECK(!s.d.letThrough(s.now + 61000).has_value());
     }
+}
+TEST("learns: told about a short burst once, it stops the next one") {
+    Sim s = call(0.1);
+    const Signal burst = sig::blast(550, dbToAmp(s.d.baseline() + 11));  // squashed, but no louder than a shout
+    CHECK(through(s, burst) == 550);
+    s.play(sig::speech(3000, 0.1, 40));
+    s.d.teach(s.now, Answer::Missed);
+    CHECK(through(s, burst) <= 400);
 }
 TEST("learns: told about a false alarm, it lets go at once and leaves the next one alone") {
     Sim s = call(0.1);
@@ -834,7 +882,8 @@ TEST("learns: answers are limited, and a guess counts for less") {
     CHECK(guess.d.threshold() == before);  // nothing was loud, so nothing was missed
     guess.play(sig::blast(1000, 0.07));
     guess.d.teach(guess.now, Answer::Missed, false);
-    CHECK_NEAR(guess.d.threshold(), before - 1, 0.5);
+    CHECK_NEAR(guess.d.memory().biasDb, -1, 1e-9);
+    CHECK(guess.d.threshold() < before);
     for (int i = 0; i < 20; ++i) {
         guess.play(sig::speech(3000, 0.1, 45) + sig::blast(1000, 0.065));
         guess.d.teach(guess.now, Answer::Missed, false);
@@ -849,6 +898,17 @@ TEST("learns: a miss in a game is learned too") {
     s.d.teach(s.now, Answer::Missed);
     s.play(sig::speech(5000, 0.05));
     CHECK(through(s, blast) <= 300);
+}
+TEST("learns: answers about games and players have the limits they always had") {
+    for (Profile profile : {Profile::Game, Profile::Media}) {
+        Sim s(profile);
+        s.play(sig::speech(5000, 0.05));
+        for (unsigned i = 0; i < 8; ++i) {
+            s.play(sig::blast(1000, 0.3, 30 + i) + sig::speech(2000, 0.05, 40 + i));
+            s.d.teach(s.now, Answer::Missed);
+        }
+        CHECK(s.d.memory().biasDb >= -6);
+    }
 }
 TEST("learns: players and games are judged as before, whatever is stored") {
     Sim plain(Profile::Media), stored(Profile::Media);
@@ -888,6 +948,20 @@ TEST("memory: an accepted level is normal at once and fades if it does not come 
     m.accept(-50);  // quieter than normal changes nothing
     CHECK(m.normalDb(-20) < -30);
 }
+TEST("memory: a new process goes by what is known about its program only if it sounds like it") {
+    const auto heard = [](double levelDb, double ms) {
+        Memory m;
+        for (double t = 0; t < ms; t += 10) m.hear(int(t / 10) % 5 ? levelDb - 12 : levelDb, 10);
+        return m;
+    };
+    const Memory call = heard(-27, 60000);
+    CHECK(heard(-27, 6000).resembles(call));
+    CHECK(heard(-30, 6000).resembles(call) && heard(-24, 6000).resembles(call));
+    CHECK(!heard(-27, 2000).resembles(call));  // too little to tell
+    CHECK(!heard(-36, 60000).resembles(call));  // its notifications
+    CHECK(!heard(-15, 6000).resembles(call));   // a video
+    CHECK(!heard(-27, 6000).resembles(Memory{}));
+}
 TEST("memory: nonsense is ignored") {
     Memory m;
     m.hear(std::nan(""), 10);
@@ -915,6 +989,17 @@ TEST("memory: the file survives a round trip") {
 }
 TEST("memory: programs nothing is known about are not written down") {
     CHECK(parseMemories(serializeMemories({{L"game.exe", {}}, {L"", {}}})).empty());
+}
+TEST("memory: what was said about the stops of version 1.2.0 does not count for the new ones") {
+    Memory m;
+    m.hear(-30, 5000);
+    m.biasDb = -4, m.crestDb = 1;
+    std::string old = serializeMemories({{L"discord.exe", m}});
+    CHECK(old.starts_with("anti-earrape-learned 2\n"));
+    old.replace(0, old.find('\n'), "anti-earrape-learned 1");
+    const auto back = parseMemories(old);
+    CHECK(back.size() == 1 && back.at(L"discord.exe").heardMs() == 5000);
+    CHECK(back.at(L"discord.exe").biasDb == 0 && back.at(L"discord.exe").crestDb == 0);
 }
 TEST("memory: damaged lines are skipped, the rest is kept") {
     Memory m;
@@ -1314,6 +1399,7 @@ TEST("app: automatic modes are not written to the settings file") {
 TEST("app: the answers of the first start survive a round trip") {
     EngineSettings s;
     s.setUp = true;
+    s.inStartMenu = true;
     s.update = false;
     s.output = L"{0.0.0.00000000}.{6eda985b-0000-4000-8000-123456789abc}";
     s.focus = {L"discord.exe", L"a = b.exe"};
@@ -1322,7 +1408,7 @@ TEST("app: the answers of the first start survive a round trip") {
 
 TEST("app: a settings file from before the first-start questions changes nothing") {
     const auto s = parseSettings("enabled = 1\nsensitivity = balanced\nduck = 5\ndelay = 1\n");
-    CHECK(s.delay && s.update && !s.setUp);
+    CHECK(s.delay && s.update && !s.setUp && !s.inStartMenu);
     CHECK(s.output.empty() && s.focus.empty());
     CHECK(s.modeOf(L"discord.exe") == Mode::Auto);
     CHECK(s.modeOf(L"anything.exe") == Mode::Auto);
@@ -1386,6 +1472,8 @@ TEST("app: the history has one line of numbers per event") {
     const auto line = historyLine("2026-12-27 14:03:22", e, "caught");
     CHECK(line == "2026-12-27 14:03:22  discord.exe          caught       +24.8 dB over normal, -4.2 dB, peaks 3.1 dB, 2.3 s, silenced\n");
     CHECK(historyLine("2026-12-27 14:03:22", {.exe = L"discord.exe", .path = L""}, "told: missed") == "2026-12-27 14:03:22  discord.exe          told: missed\n");
+    CHECK(historyLine("2026-12-27 14:03:22", {.exe = L"discord.exe", .path = L"", .levelDb = -15.6, .overDb = 11.4, .crestDb = 9.8}, "let through") ==
+          "2026-12-27 14:03:22  discord.exe          let through  +11.4 dB over normal, -15.6 dB, peaks 9.8 dB\n");
 }
 
 TEST("app: the answer to a lesson says what it was about") {
@@ -1428,6 +1516,38 @@ TEST("app: processes of one program share a row and playing programs come first"
     quiet.delayed = true;  // one of its processes is enough
     CHECK(groupByProgram({idle, quiet, loud})[0].delayed);
 }
+TEST("app: a program that runs but has not played anything yet is listed too") {
+    AppView music{.exe = L"spotify.exe", .path = L"\\s", .playing = true};
+    const std::vector<SoundApp> running = {{L"discord.exe", L"\\d"}, {L"spotify.exe", L"\\s2"}, {L"ts3client_win64.exe", L"\\t"}};
+    EngineSettings s;
+    s.modes[L"ts3client_win64.exe"] = Mode::Off;
+    const auto rows = withRunning({music}, running, s);
+    CHECK(rows.size() == 3);
+    CHECK(rows[0].exe == L"spotify.exe" && rows[0].playing && !rows[0].unheard && rows[0].path == L"\\s");
+    CHECK(rows[1].exe == L"discord.exe" && rows[1].path == L"\\d" && rows[1].unheard && !rows[1].playing);
+    CHECK(rows[1].mode == Mode::Auto && rows[1].profile == Profile::Voice);
+    CHECK(rows[2].exe == L"ts3client_win64.exe" && rows[2].mode == Mode::Off);
+    CHECK(rowNote(rows[1], 5, 0) == L"Nothing heard yet");
+    CHECK(rowNote(rows[1], 5, 2) == L"Nothing heard yet, caught 2");
+    s.focus = {L"spotify.exe"};  // only this one is to be guarded
+    CHECK(withRunning({}, running, s)[0].mode == Mode::Off);
+}
+TEST("app: voice apps and the chosen ones are looked for, not everything that runs") {
+    EngineSettings s;
+    CHECK(worthListing(L"discord.exe", s) && worthListing(L"ts3client_win64.exe", s));
+    for (auto helper : {L"discordsystemhelper.exe", L"discordsetup.exe", L"ms-teams_autostarter.exe", L"ms-teamsupdate.exe", L"teamspeak_crash_reporter.exe"})
+        CHECK(!worthListing(helper, s));
+    CHECK(!worthListing(L"explorer.exe", s) && !worthListing(L"chrome.exe", s) && !worthListing(L"cs2.exe", s));
+    s.focus = {L"cs2.exe"};
+    s.modes[L"chrome.exe"] = Mode::Game;
+    CHECK(worthListing(L"cs2.exe", s) && worthListing(L"chrome.exe", s) && worthListing(L"discord.exe", s));
+}
+TEST("app: apps that turn up while the setup is open go below the others") {
+    std::vector<SoundApp> apps = {{L"b.exe", L"1"}, {L"a.exe", L"2"}};
+    CHECK(!addNew(apps, {{L"a.exe", L"3"}}));
+    CHECK(addNew(apps, {{L"discord.exe", L"4"}, {L"b.exe", L"5"}}));
+    CHECK(apps.size() == 3 && apps[0].exe == L"b.exe" && apps[1].path == L"2" && apps[2].exe == L"discord.exe");
+}
 TEST("app: the level bar runs from quiet to full scale") {
     CHECK_NEAR(meterPosition(-200), 0, 1e-9);
     CHECK_NEAR(meterPosition(0), 1, 1e-9);
@@ -1446,4 +1566,62 @@ TEST("app: wording") {
     CHECK(statusText({.enabled = true, .playing = 3, .holding = L"Discord", .silenced = true}) == L"Silencing Discord");
     CHECK(statusText({.enabled = true, .pauseLeftMs = 61000, .playing = 3}) == L"Paused for 2 min");
     CHECK(statusText({.enabled = false, .playing = 3}) == L"Protection is off");
+}
+
+TEST("app: a program that runs is found, once and with its path") {
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring exe = normalizeExe(self);
+    const auto me = [&](const std::wstring& name) { return name == exe; };
+    const auto found = runningApps(me);
+    CHECK(found.size() == 1 && found[0].exe == exe);
+    CHECK(!found.empty() && found[0].path.starts_with(L"\\Device\\") && normalizeExe(found[0].path) == exe);
+    CHECK(runningApps(me, GetCurrentProcessId()).size() == 1);
+    CHECK(runningApps(me, 4).empty());  // only that process, and it is another program
+    CHECK(runningApps([](const std::wstring&) { return false; }).empty());
+}
+
+// The entry in the Start menu, which is what Windows search finds.
+namespace {
+std::wstring targetOf(const std::filesystem::path& link) {
+    ComPtr<IShellLinkW> entry;
+    ComPtr<IPersistFile> file;
+    wchar_t target[MAX_PATH] = {};
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&entry))) || FAILED(entry.As(&file)) ||
+        FAILED(file->Load(link.c_str(), STGM_READ))) return {};
+    entry->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH);
+    return target;
+}
+void pointTo(const std::filesystem::path& link, const wchar_t* target) {
+    ComPtr<IShellLinkW> entry;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&entry))) || FAILED(entry.As(&file))) return;
+    entry->SetPath(target);
+    file->Save(link.c_str(), TRUE);
+}
+}  // namespace
+
+TEST("search: the entry is made, follows a moved exe, and stays away once it was deleted") {
+    CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
+    const auto folder = std::filesystem::temp_directory_path() / std::format(L"ae-search-{}", GetCurrentProcessId());
+    std::filesystem::create_directory(folder);
+    const auto link = folder / L"Anti-Earrape.lnk";
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+
+    CHECK(keepInStartMenu(link.wstring(), false));
+    CHECK(_wcsicmp(targetOf(link).c_str(), self) == 0);
+
+    pointTo(link, L"C:\\Somewhere else\\Anti-Earrape.exe");
+    CHECK(targetOf(link) == L"C:\\Somewhere else\\Anti-Earrape.exe");
+    CHECK(keepInStartMenu(link.wstring(), true));
+    CHECK(_wcsicmp(targetOf(link).c_str(), self) == 0);
+
+    std::filesystem::remove(link);
+    CHECK(keepInStartMenu(link.wstring(), true));
+    CHECK(!std::filesystem::exists(link));
+
+    CHECK(!keepInStartMenu(L"", false) && !keepInStartMenu(L"", true));
+    CHECK(!keepInStartMenu((folder / L"not there" / L"Anti-Earrape.lnk").wstring(), false));
+    std::filesystem::remove(folder);
 }

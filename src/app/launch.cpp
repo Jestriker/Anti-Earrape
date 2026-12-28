@@ -59,6 +59,17 @@ std::wstring Launch::folder() const {
     return path;
 }
 
+std::wstring Launch::startMenuPath() const {
+    std::wstring path = data;
+    if (path.empty()) {
+        PWSTR programs = nullptr;
+        SHGetKnownFolderPath(FOLDERID_Programs, KF_FLAG_CREATE, nullptr, &programs);
+        path = takeString(programs);
+        if (path.empty()) return {};
+    }
+    return path + L"\\Anti-Earrape.lnk";
+}
+
 std::wstring Launch::instanceName() const {
     return testing() ? std::format(L"Anti-Earrape-{:x}", std::hash<std::wstring>{}(data)) : L"Anti-Earrape";
 }

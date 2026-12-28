@@ -17,10 +17,10 @@ constexpr double kGateDb = -55;           // quieter than this says nothing abou
 constexpr double kLearnUp = 6, kLearnDown = 0.67;  // dB/s, settles near the 90th percentile
 constexpr double kLeastJump = 5, kLeastShapedJump = 4;  // whatever the user says
 constexpr double kLeastCrest = 1.5, kMostCrest = 7;
+constexpr double kLeastShapedMs = 200, kSoonerMs = 125, kLaterMs = 40;  // per dB that the user moved the stop
 constexpr size_t kShapeLooks = 15, kFewestLooks = 10;  // blocks needed to see a shape
 constexpr struct { size_t looks; double withinDb; } kFlat[] = {{25, 1.2}, {40, 3}};
 constexpr double kFlatPart = 0.93;
-constexpr double kShapedMs = 200;         // a ping fades away in less
 constexpr double kCleanCrest = 0.8;       // this far from squashed is surely not
 constexpr double kMildDb = 3, kMildMs = 250;  // hardly past the threshold, and clean: a loud laugh
 constexpr double kHeldMemoryMs = 20000;
@@ -80,8 +80,10 @@ void Detector::setExactTrusted(bool trusted) {
 double Detector::recent() const { return std::clamp(recentDb_, t_.floorDb - t_.jumpDb - 2, t_.ceilDb - t_.jumpDb + 10); }
 
 double Detector::baseline() const {
-    return learns() ? std::clamp(normal_, t_.knownFloorDb - t_.jumpDb - 2, t_.ceilDb - t_.jumpDb + 10) : recent();
+    return learns() ? std::clamp(normal_, t_.knownFloorDb - t_.knownJumpDb - 2, t_.ceilDb - t_.jumpDb + 10) : recent();
 }
+
+double Detector::jump() const { return t_.jumpDb + (learns() ? (t_.knownJumpDb - t_.jumpDb) * memory_.sure() : 0) + memory_.biasDb; }
 
 double Detector::floor() const {
     return t_.floorDb + (learns() ? (t_.knownFloorDb - t_.floorDb) * memory_.sure() : 0) + std::min(memory_.biasDb, 0.0);
@@ -90,13 +92,18 @@ double Detector::floor() const {
 double Detector::ceiling() const { return t_.ceilDb + std::clamp(memory_.biasDb, 0.0, kMostCeilLift); }
 
 double Detector::threshold() const {
-    return std::clamp(baseline() + std::max(t_.jumpDb + memory_.biasDb, kLeastJump), floor(), ceiling());
+    return std::clamp(baseline() + std::max(jump(), kLeastJump), floor(), ceiling());
 }
 
 double Detector::shapedThreshold() const {
     if (!learns()) return threshold();
-    const double jump = t_.jumpDb + (t_.shapedJumpDb - t_.jumpDb) * memory_.sure();
-    return std::min(std::max(baseline() + std::max(jump + memory_.biasDb, kLeastShapedJump), floor()), threshold());
+    const double shaped = t_.jumpDb + (t_.shapedJumpDb - t_.jumpDb) * memory_.sure() + memory_.biasDb;
+    return std::min(std::max(baseline() + std::max(shaped, kLeastShapedJump), floor()), threshold());
+}
+
+double Detector::shapedMs() const {
+    if (!t_.learns) return kLeastShapedMs;
+    return std::max(t_.shapedMs + (memory_.biasDb < 0 ? kSoonerMs : kLaterMs) * memory_.biasDb, kLeastShapedMs);
 }
 
 double Detector::crestLimit() const { return std::clamp(t_.crestDb + memory_.crestDb, kLeastCrest, kMostCrest); }
@@ -104,7 +111,7 @@ double Detector::crestLimit() const { return std::clamp(t_.crestDb + memory_.cre
 double Detector::releaseThreshold() const {
     // What the app got used to counts as normal, but nothing above the ceiling does.
     if (forItsShape_) return std::min(triggerThreshold_ - kReleaseBelow / 2 + std::max(0.0, baseline() - baselineThen_), ceiling());
-    return std::max(triggerThreshold_ - kReleaseBelow, std::min(baseline() + t_.jumpDb + memory_.biasDb - kReleaseBelow, ceiling()));
+    return std::max(triggerThreshold_ - kReleaseBelow, std::min(baseline() + jump() - kReleaseBelow, ceiling()));
 }
 
 // Normal sound tops the threshold briefly and by a little, a blast by a lot.
@@ -299,7 +306,7 @@ void Detector::feedExact(double now, double blockDb, double meanDb, double crest
 
     if (listening(now)) {
         shapedMs_ = blast && known && lately().levelDb >= shapedThreshold() ? shapedMs_ + 10 : 0;
-        if (shapedMs_ >= kShapedMs) {
+        if (shapedMs_ >= shapedMs()) {
             trigger(now, Source::Exact, lately().levelDb, shapedThreshold());
             return;
         }

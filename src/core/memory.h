@@ -20,6 +20,9 @@ public:
     // Takes back whatever was learned from sound this loud or louder.
     void forgetAbove(double levelDb);
 
+    // Whether this could be more of the sound that `known` was learned from.
+    bool resembles(const Memory& known) const;
+
     double heardMs() const { return total_; }
     double sure() const;  // 0 to 1: how much of this is more than a guess
     // The level its loud moments reach (90th percentile). As long as little has
@@ -34,6 +37,8 @@ public:
 private:
     friend std::string serializeMemories(const std::map<std::wstring, Memory>&);
     friend std::map<std::wstring, Memory> parseMemories(std::string_view);
+
+    double loudLevel() const;
 
     static constexpr int kQuietest = -55, kLevels = 56;  // one per dB
     std::array<float, kLevels> ms_{};

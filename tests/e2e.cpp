@@ -50,7 +50,7 @@ int failed = 0;
 #define MUST(hr) \
     do { const HRESULT h_ = (hr); if (FAILED(h_)) { std::printf("%s failed: 0x%08lx\n", #hr, h_); std::exit(3); } } while (0)
 
-enum Sound : LONG { Speech, Blast, Quiet, Quit, SofterBlast, Hum, Clicks, Tone, Music, Wait };
+enum Sound : LONG { Speech, Blast, Quiet, Quit, SofterBlast, Hum, Clicks, Tone, Music, Softly, Ping, Wait };
 struct Shared {
     volatile LONG sound;
     volatile LONG offset;  // start the next sound this many samples into a buffer
@@ -112,14 +112,20 @@ int player(const std::wstring& name) {
     for (size_t i = 0; i < clicks.size(); i += sig::ms(100)) std::copy(click.begin(), click.end(), clicks.begin() + i);
     sig::Signal softer = sig::blast(1000);  // stays 4 dB below full scale
     for (float& x : softer) x *= 0.6f;
-    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000), {}, softer, sig::sine(220, 0.32, 1000), clicks, sig::sine(1000, 1, 1000), sig::loudMusic(4000, 1.0)};
+    sig::Signal ping = sig::sine(880, 0.25, 1500);
+    for (size_t i = 0; i < ping.size(); ++i) ping[i] *= float(std::exp(-double(i) / sig::kRate / 0.12));
+    const sig::Signal sounds[] = {sig::speech(3000, 0.35), sig::blast(1000), sig::silence(1000), {}, softer, sig::sine(220, 0.32, 1000), clicks, sig::sine(1000, 1, 1000), sig::loudMusic(4000, 1.0),
+                                  sig::speech(3000, 0.05), ping};
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> render;
     MUST(testDevice()->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())));
     WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT, 2, sig::kRate, sig::kRate * 8, 8, 32, 0};
+    const GUID common = {0x8c1d7a40, 0x2f6e, 0x4b0b, {0xa3, 0x5d, 0x71, 0xe4, 0x09, 0xc6, 0x52, 0x1f}};
+    const bool joins = name.find(L"shared") != std::wstring::npos;  // an entry in the mixer that several processes may use
     MUST(client->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                            200000, 0, &f, nullptr));
+                            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY |
+                                (joins ? AUDCLNT_STREAMFLAGS_CROSSPROCESS : 0),
+                            200000, 0, &f, joins ? &common : nullptr));
     Handle event(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     client->SetEventHandle(event.get());
     MUST(client->GetService(IID_PPV_ARGS(&render)));
@@ -797,16 +803,16 @@ void cost() {
         RegCloseKey(key);
     }
     Sleep(1000);
-    const auto measure = [&](const char* what, double limit) {
+    const auto measure = [&](const char* what, int seconds, double limit) {  // as long as from one look for new apps to the next
         const auto c0 = cpu();
-        Sleep(4000);
-        const double percent = 100.0 * double(cpu() - c0) / (4.0 * mhz * 1e6);
+        Sleep(DWORD(seconds) * 1000);
+        const double percent = 100.0 * double(cpu() - c0) / (double(seconds) * mhz * 1e6);
         EXPECT(percent < limit, "%s: %.3f %% of one core", what, percent);
     };
-    measure("while an app plays", 1.5);
+    measure("while an app plays", 10, 1.5);
     app.close();
     Sleep(6000);
-    measure("while nothing plays", 0.05);
+    measure("while nothing plays", 20, 0.05);
 }
 }  // namespace
 
@@ -1415,6 +1421,7 @@ void learn() {
     auto o = prepare();
     o.learned = kept;
     second.start(std::move(o), voice());
+    Sleep(6000);  // it has to hear that this is the same sound
     const double again = threshold(second);
     EXPECT(std::fabs(again - after) < 3, "and the next start carries on with it (%.1f dB)", again);
     second.teach(Answer::Missed);
@@ -1437,7 +1444,7 @@ void learn() {
     EXPECT(empty.empty() || empty.begin()->second.biasDb == 0, "until it is told to forget");
     second.stop();
 
-    // The next process of a program carries on where the last one stopped.
+    // The next process of a program carries on where the last one stopped, once it turns out to sound like it.
     Mapping next(L"ae_e2e_learn_next");
     next.shared->sound = Wait;
     Process newcomer(L"player ae_e2e_learn_next");
@@ -1461,10 +1468,103 @@ void learn() {
     Sleep(500);
     const double one = heard();
     next.shared->sound = Speech;
-    Sleep(4000);
-    next.shared->sound = quiet.shared->sound = Quit;
+    Sleep(11000);
     const double both = heard();
+    next.shared->sound = quiet.shared->sound = Quit;
     EXPECT(one > 3000 && both > one + 1500, "a restarted program goes on learning (%.1f s, then %.1f s)", one / 1000, both / 1000);
+}
+
+// What is known after two minutes of a call that sounds like Softly.
+Memory quietCall() {
+    const sig::Signal talk = sig::speech(3000, 0.05);
+    LevelMeter meter;
+    meter.configure(sig::kRate, 1);
+    Memory known;
+    for (int i = 0; i < 40; ++i)
+        for (size_t at = 0; at + 480 <= talk.size(); at += 480) known.hear(powerToDb(meter.process(&talk[at], 480).mean), 10);
+    return known;
+}
+
+// A restarted program takes over what was learned before. That must not undo what
+// the user has said in the meantime.
+void word() {
+    App app(L"ae_e2e_word");
+    app.play(Softly);
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    std::atomic<int> catches{0};
+    auto o = options(app, tempJournal(L"word"));
+    o.onCatch = [&](const CatchEvent&) { ++catches; };
+    o.learned[L"e2e.exe"] = quietCall();
+    AudioEngine engine;
+    engine.start(o, voice());
+    Sleep(1000);
+    app.play(Hum);
+    const double since = nowMs();
+    EXPECT(app.waitFor(isLow, 2000), "what is far too loud for the last call is stopped in the first seconds already (after %.0f ms)", nowMs() - since);
+    app.play(Softly);
+    EXPECT(reaches(catches, 1, 4000) && app.waitFor(isUser, 3000), "and reported");
+    engine.teach(Answer::Wrong);
+    const auto stop = [&] {
+        const auto apps = engine.view();
+        return apps.empty() ? 0 : apps.front().thresholdDb;
+    };
+    Sleep(500);
+    const double said = stop();
+    Sleep(7000);
+    const double later = stop();
+    EXPECT(later > said - 1.5, "\"that was no earrape\" still counts later on (stop at %.1f, then %.1f dB)", said, later);
+}
+
+// Discord plays its own sounds from another process than the call.
+void pings() {
+    App call(L"ae_e2e_pings_call"), other(L"ae_e2e_pings_other");
+    other.play(Quiet);
+    call.play(Softly);
+    call.volume->SetMasterVolume(kUserVolume, nullptr);
+    other.volume->SetMasterVolume(kUserVolume, nullptr);
+    std::atomic<int> catches{0};
+    auto o = options(call, tempJournal(L"pings"));
+    o.onlyPids.push_back(other.process->pid);
+    o.onCatch = [&](const CatchEvent& e) {
+        std::printf("  caught %.1f dB, %+.1f dB over normal, peaks %.1f dB\n", e.levelDb, e.overDb, e.crestDb);
+        ++catches;
+    };
+    o.learned[L"e2e.exe"] = quietCall();
+    const double heardMs = o.learned.at(L"e2e.exe").heardMs();
+    AudioEngine engine;
+    engine.start(o, voice());
+    Sleep(9000);
+    const auto stops = [&] {
+        double low = 0, high = -200;
+        for (auto& row : engine.view()) low = std::min(low, row.thresholdDb), high = std::max(high, row.thresholdDb);
+        return std::pair{low, high};
+    };
+    const auto [callDb, pingDb] = stops();
+    EXPECT(callDb < -14 && pingDb > callDb + 4, "the call is known by now, the other process is not judged by it (%.1f and %.1f dB)", callDb, pingDb);
+    const auto lowered = [&](App& app, double ms) {
+        const double until = nowMs() + ms;
+        int times = 0;
+        while (nowMs() < until) times += !isUser(app.level()), Sleep(5);
+        return times;
+    };
+    other.play(Ping);
+    EXPECT(lowered(other, 9000) == 0 && catches == 0, "six pings, far louder than the quiet call, are left alone");
+    other.play(Blast);
+    EXPECT(other.waitFor(isLow, 200), "a blast from there is still caught (%.4f)", other.level());
+    other.play(Quiet);
+    call.play(Blast);
+    EXPECT(call.waitFor(isLow, 200), "and one in the call (%.4f)", call.level());
+    call.play(Softly);
+    EXPECT(call.waitFor(isUser, 3000) && other.waitFor(isUser, 3000), "both get their volume back (%.3f, %.3f)", call.level(), other.level());
+    const Memory now = engine.learned().at(L"e2e.exe");
+    EXPECT(now.heardMs() > heardMs && now.resembles(o.learned.at(L"e2e.exe")), "what is kept is the call (%.0f, then %.0f s of sound)",
+           heardMs / 1000, now.heardMs() / 1000);
+    const auto [callBefore, pingBefore] = stops();
+    engine.teach(Answer::Wrong);
+    Sleep(500);
+    const auto [callAfter, pingAfter] = stops();
+    EXPECT(engine.learned().at(L"e2e.exe").biasDb > 0 && callAfter > callBefore + 1 && pingAfter > pingBefore + 1,
+           "what the user says counts for both (%.1f to %.1f dB, %.1f to %.1f dB)", callBefore, callAfter, pingBefore, pingAfter);
 }
 
 // Guarding only the chosen output and the chosen apps.
@@ -1537,6 +1637,93 @@ void choice() {
     EXPECT(!playing(), "and no longer once it is closed");
 }
 
+// A program that is started again is a new process, and has nothing in the mixer until it plays something.
+void found() {
+    struct Start {
+        std::wstring name;
+        Mapping map{name};
+        std::unique_ptr<Process> process;
+        explicit Start(int i) : name(L"ae_e2e_found_" + std::to_wstring(i)) {
+            map.shared->sound = Wait;
+            process = std::make_unique<Process>(L"player " + name);
+        }
+    };
+    std::vector<std::unique_ptr<Start>> starts;
+    EngineOptions o;
+    o.journalPath = tempJournal(L"found");
+    o.calibrationDb = kCalibrationDb;
+    for (int i = 0; i < 9; ++i) {
+        starts.push_back(std::make_unique<Start>(i));
+        o.onlyPids.push_back(starts.back()->process->pid);
+    }
+    AudioEngine engine;
+    engine.start(o, voice());
+    Sleep(1500);
+    EXPECT(engine.view().empty(), "nothing is listed before it plays");
+    double slowest = 0, longest = 0;
+    int guarded = 0;
+    const auto until = [&](size_t rows) {
+        const double from = nowMs();
+        while (engine.view().size() != rows && nowMs() - from < 40000) Sleep(5);
+        return nowMs() - from;
+    };
+    const auto play = [](Start& start) {
+        start.map.shared->sound = Speech;
+        while (!start.map.shared->started) Sleep(1);
+    };
+    for (size_t i = 0; i < 5; ++i) {
+        play(*starts[i]);
+        slowest = std::max(slowest, until(1));
+        guarded += viewOf(engine).profile == Profile::Voice;
+        starts[i]->process->kill();
+        longest = std::max(longest, until(0));
+    }
+    EXPECT(slowest < 500 && guarded == 5, "each new process is listed as guarded (%d of 5) after %.0f ms at most", guarded, slowest);
+    EXPECT(longest < 1000, "and gone from the list %.0f ms after it is closed, at most", longest);
+    for (size_t i = 5; i < 9; ++i) starts[i]->map.shared->sound = Speech;  // as Discord does, which has several
+    for (size_t i = 5; i < 9; ++i) play(*starts[i]);
+    slowest = until(4);
+    EXPECT(slowest < 500, "four that start at the same time are all listed after %.0f ms", slowest);
+    for (size_t i = 5; i < 9; ++i) starts[i]->process->kill();
+    longest = until(0);
+    EXPECT(longest < 1000, "and gone after %.0f ms", longest);
+}
+
+// Windows does not say which program an entry belongs to that several may use. Xbox Game Bar has one.
+void shared() {
+    App app(L"ae_e2e_shared");
+    app.volume->SetMasterVolume(kUserVolume, nullptr);
+    const auto listed = [](const AudioEngine& engine) {
+        const auto all = engine.view();
+        return all.size() == 1 ? all.front() : AppView{L"nothing, or more than one"};
+    };
+    {
+        AudioEngine engine;
+        engine.start(options(app, tempJournal(L"shared")), voice());
+        Sleep(1200);
+        const auto v = listed(engine);
+        EXPECT(v.exe == L"e2e.exe" && v.path.starts_with(L"\\Device\\") && v.path.ends_with(L"\\e2e.exe"), "it goes by the name of its program (%ls, %ls)",
+               v.exe.c_str(), v.path.c_str());
+        EXPECT(v.mode == Mode::Voice && v.profile == Profile::Voice, "and gets the mode chosen for that program");
+        app.play(Blast);
+        EXPECT(app.waitFor(isLow, 100), "a blast is lowered (%.4f)", app.level());
+        app.play(Speech);
+        EXPECT(app.waitFor(isUser, 5000), "the volume comes back (%.3f)", app.level());
+    }
+    Mapping map(L"ae_e2e_shared_too");
+    map.shared->sound = Speech;
+    Process other(L"player ae_e2e_shared_too");  // joins the same entry
+    for (int i = 0; i < 300 && !map.shared->started; ++i) Sleep(10);
+    const auto afterwards = options(app, tempJournal(L"shared_ended"));
+    app.process.reset();  // Windows can name an ended program for as long as somebody holds on to it
+    Sleep(300);
+    AudioEngine engine;
+    engine.start(afterwards, voice());
+    Sleep(1200);
+    const auto v = listed(engine);
+    EXPECT(v.exe.empty() && v.path.empty(), "without its program it has no name, not a wrong one ('%ls', '%ls')", v.exe.c_str(), v.path.c_str());
+}
+
 int wmain(int argc, wchar_t** argv) {
     MUST(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
     const std::wstring first = argc > 1 ? argv[1] : L"";
@@ -1559,7 +1746,7 @@ int wmain(int argc, wchar_t** argv) {
         {L"deaf", deaf}, {L"music", music},
         {L"mute", mute}, {L"user", user}, {L"restart", restart}, {L"crash", crash}, {L"program", program}, {L"single", single}, {L"cost", cost},
         {L"delay", delay}, {L"delayuser", delayUser}, {L"delayfaults", delayFaults}, {L"delayodd", delayOdd}, {L"delayapps", delayApps},
-        {L"learn", learn}, {L"choice", choice},
+        {L"learn", learn}, {L"choice", choice}, {L"shared", shared}, {L"found", found}, {L"pings", pings}, {L"word", word},
         {L"delaycrash", delayCrash}, {L"delayprogram", delayProgram}, {L"delaylong", delayLong}};
     int ran = 0;
     for (auto& [name, run] : all) {

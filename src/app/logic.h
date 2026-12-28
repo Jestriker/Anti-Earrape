@@ -40,6 +40,16 @@ bool startupApproved(const std::vector<uint8_t>& blob);
 // One row per program (Discord runs several processes), playing ones first.
 std::vector<AppView> groupByProgram(std::vector<AppView> apps);
 
+struct SoundApp {
+    std::wstring exe, path;
+};
+// A program is in the mixer only once it has played something. Voice apps, and
+// those the user has made a choice about, are listed as soon as they run.
+bool worthListing(const std::wstring& exe, const EngineSettings& settings);
+std::vector<AppView> withRunning(std::vector<AppView> rows, const std::vector<SoundApp>& running, const EngineSettings& settings);
+// Adds what is not in the list yet to its end. False if there was nothing new.
+bool addNew(std::vector<SoundApp>& apps, const std::vector<SoundApp>& more);
+
 // The words next to an app's name.
 std::wstring rowNote(const AppView& row, double duckPercent, int caught);
 

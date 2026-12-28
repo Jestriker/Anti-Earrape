@@ -66,14 +66,34 @@ Up to version 1.1.0 the floor was fixed at -16 dB, and normal loudness was whate
 For voice apps whose own samples can be read, this is what happens now:
 
 - **Memory.** Each program has a histogram of how loud its sound has been, in 1 dB steps over about the last five minutes of sound. "Normal" is its 90th percentile. It is saved, and counts for less after a restart so that a new call can still move it.
-- **The floor follows certainty.** It starts at -16 dB and goes down to -32 dB as the memory fills up.
-- **Shape.** Clipped, squashed noise has peaks less than 5.5 dB above its average, talking has 10 to 20. Sound with that shape, or with a level that does not move, is stopped 7 dB above normal instead of 11 to 16.
+- **One memory per process.** Discord plays the call from one process and its pings, join sounds and videos from another, at a different loudness. Each process learns for itself. For a new one, what is saved for the program is only a hint at first: it may be up to 6 dB louder than that, and the hint does not count until its own samples can be read. A ping out of silence is over by then. Once five seconds of its sound match the saved memory it takes that over, so a restarted Discord does not start from nothing. If they do not match, it needs two minutes of its own sound to replace what is saved. What the user said counts for all processes, from the start.
+- **The threshold follows certainty.** With an empty memory it is 11 dB above normal and never below -16 dB. As the memory fills up it moves to 15 dB above normal, and the floor goes down to -22 dB.
+- **Shape.** Clipped, squashed noise has peaks less than 5.5 dB above its average, talking has 10 to 20. Sound with that shape, or with a level that does not move, is already stopped 10 dB above normal, once it has lasted 0.45 seconds.
 - **What is learned.** Nothing that sounds like a blast. A clean voice that stays loud is accepted after three seconds. Anything else has to play without a break for 12 seconds, and twice as long for every 3 dB beyond 10 dB above normal, up to two minutes. So a blast that goes on for minutes without a pause does get through in the end. The alternative is music that never comes back.
-- **The user's word.** "Missed an earrape" moves that program's threshold down far enough to have caught it, 2 dB at least. "That was no earrape" moves it up and makes that level normal for a while. Turning the app down or up by hand at such a moment counts as a guess, moves it by 1 dB, and never by more than 3 dB in total.
+- **The user's word.** "Missed an earrape" moves that program's threshold down far enough to have caught it, 2 dB at least and 6 dB in all, and squashed sound no longer has to last 0.45 seconds but 0.2. "That was no earrape" moves it up and makes that level normal for a while. Turning the app down or up by hand at such a moment counts as a guess, moves it by 1 dB, and never by more than 3 dB in total.
 
 Games, media and apps without readable samples are judged as before.
 
-Tested with made-up calls at three loudness levels: speech from Windows' built-in voices, screams, clipped microphones, tones, noise and music. Two sets of these were generated after the tuning was finished and never used for it. In those, 178 of 192 blasts were stopped, against 79 by version 1.1.0. Five minutes of talking per level was never turned down by either. The price is that loud music in a call is held down for longer until it is accepted: 15 to 52 seconds, where 1.1.0 needed 0 to 45.
+#### Why 15 dB
+
+Version 1.2.0 stopped known apps from 11 dB above normal, and squashed sound from 7 dB once it had lasted 0.2 seconds. It was tested with made-up calls in which people talked and blasts went off, but nobody shouted, laughed or got pinged. In real use it turned down Discord's own notification sounds and the louder moments of ordinary calls.
+
+The numbers were chosen again with the loudness curve of a real call (levels only, no sound was kept). In 23 minutes of sound 1.2.0 would have stepped in 29 times, mostly at 9 to 12 dB above normal and for less than a second. This version does not step in at all.
+
+New made-up calls have shouts, yells, laughter, pings, join sounds and ringing in them. They are 6 to 14 dB above normal, as loud as a mild blast, so one or the other has to give:
+
+| | 1.2.0 | now |
+|---|---|---|
+| Harmless sounds turned down | 324 of 504 | 56 of 504 |
+| Blasts 16 dB or more above normal, stopped | all 128 | all 128 |
+| Blasts 13 dB above normal, stopped | 47 of 48 | 41 of 48 |
+| Blasts 11 dB above normal, stopped | all 48 | 22 of 48 |
+
+All rows count what was stopped within 0.8 seconds. The numbers were tuned on these same calls, so expect a little worse. Of the 33 others, 4 were stopped later and 29 not at all. 20 of those were in the quietest call. "Missed an earrape" is there for them: it lowers both margins and the floor by up to 6 dB for that app.
+
+The floor of -22 dB is about the level of the louder moments of talking in an ordinary call. In a call so quiet that a blast stays below it, the blast gets through until the user says that it was missed. Without a floor, the first person to speak up after minutes of faint background noise would be cut off.
+
+Loud music in a call is held down until it is accepted, as before: up to 52 seconds.
 
 ### States
 

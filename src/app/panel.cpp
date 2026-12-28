@@ -347,7 +347,7 @@ void Panel::drawRow(const Theme& theme, const AppView& row, float y) {
     const float level = row.playing ? float(meterPosition(row.levelDb)) * track.w : 0;
     const float stop = float(meterPosition(row.thresholdDb)) * track.w;
     if (level > 1) canvas_->fill({track.x, track.y, std::max(level, 6.f), track.h}, off ? theme.quiet : theme.guard, 3);
-    if (off) return;
+    if (off || row.unheard) return;  // no telling yet where it would be stopped
     if (level > stop) canvas_->fill({track.x + stop, track.y, level - stop, track.h}, theme.loud, 3);
     canvas_->fill({track.x + stop - 1.5f, track.y - 4, 3, track.h + 8}, theme.back);
     canvas_->fill({track.x + stop - 1, track.y - 4, 2, track.h + 8}, held ? theme.loud : theme.text, 1);
